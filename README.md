@@ -120,5 +120,10 @@ selecting sources. Read the registered `electronics_lab_setup.md` when
 ownership or capability matters, then the registered build document when relevant.
 Use the source index's applicability rules and access routes. The
 [offline research coverage command](docs/03_benchmarks.md#research-coverage-command)
-checks a supplied policy, manifest and collector log. A software coverage verdict
-establishes neither engineering correctness nor physical qualification.
+checks a closed projection of mandatory claim/source pairs against an
+independently supplied policy and collector log. The live applicability ledger
+(REQUIRED, SUPPLEMENTARY, NOT APPLICABLE) is a source floor, not a whitelist.
+Preserve supplementary evidence outside the closed manifest for engineering
+review. COVERAGE_MET establishes packet coverage and consistency under the
+trusted policy and receipt-channel assumptions, not authenticated retrieval,
+complete research, semantic support, conflict resolution or physical qualification.
