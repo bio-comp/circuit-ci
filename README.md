@@ -110,3 +110,20 @@ acceptance, and integrations. Prefer version-qualified KiCad Happy and
 existing EDA tools over duplicating their circuit analysis. The statuses
 `HARD_FAIL`, `MISSING_DATA`, `CONFLICT_REQUIRES_REVIEW`, and `AUTO_PASS`
 are **legacy software outputs**, not stages of engineering qualification.
+
+## Research inputs
+
+For consequential Electronics Lab work, resolve the exact live Drive objects
+from the authorized private Project configuration. Read
+`PROJECT_CANONICAL_FILES.md` and the registered `SOURCE_INDEX.md` before
+selecting sources. Read the registered `electronics_lab_setup.md` when
+ownership or capability matters, then the registered build document when relevant.
+Use the source index's applicability rules and access routes. The
+[offline research coverage command](docs/03_benchmarks.md#research-coverage-command)
+checks a closed projection of mandatory claim/source pairs against an
+independently supplied policy and collector log. The live applicability ledger
+(REQUIRED, SUPPLEMENTARY, NOT APPLICABLE) is a source floor, not a whitelist.
+Preserve supplementary evidence outside the closed manifest for engineering
+review. COVERAGE_MET establishes packet coverage and consistency under the
+trusted policy and receipt-channel assumptions, not authenticated retrieval,
+complete research, semantic support, conflict resolution or physical qualification.
