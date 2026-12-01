@@ -121,8 +121,10 @@ Primary transport references: [Microchip DS20005271C](https://ww1.microchip.com/
 sections 5.1, 5.2, 8.2 and 8.3; [ST M34E04 DocID023348 Rev 7](https://www.st.com/resource/en/datasheet/m34e04.pdf)
 table 2 and sections 3.8.3–3.8.4. Microchip explicitly describes NACKed
 dummy bytes; ACK tolerance is an exercised compatibility case, not a claim
-that every EE1004 implementation acknowledges them. The exact JEDEC DDR4 SPD
-1.1 normative text was not independently retrieved from the authority
-during R1 correction. The existing layout subset and synthetic fixtures are
+that every EE1004 implementation acknowledges them. The JEDEC-authored DDR4 SPD Release 3 revision 1.1 text was partially
+consulted via a third-party mirror; publisher-authenticated normative text
+was not independently retrieved. Three additional positive capacity, rank,
+width and timing fixtures and seven rejected subset/timing fixtures use
+independent CPython CRC calculation. The layout subset and synthetic fixtures are
 not complete JEDEC qualification or proof of any installed EEPROM model.
 DRAM UNTESTED.

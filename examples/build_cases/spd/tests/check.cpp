@@ -124,5 +124,29 @@ int main(int argc, char** argv) {
     data_case(17,2,spd::Status::timing);
     data_case(18,0,spd::Status::timing);
     assert(spd::decode(reference.data.data(),256,info)==spd::Status::length && info.mib==0);
+    // Independently generated CRC-valid synthetic variants; expected capacities
+    // and timings are literal external controls, not computed by the decoder.
+    auto variant = [&](const char* suffix, spd::Status expected,
+                       uint32_t mib=0, unsigned ranks=0, unsigned width=0,
+                       unsigned tck=0, unsigned rate=0) {
+        std::string path=argv[1];
+        path.replace(path.size()-3,3,suffix);
+        std::array<uint8_t,512> bytes{};
+        std::ifstream stream(path,std::ios::binary);
+        stream.read(reinterpret_cast<char*>(bytes.data()),512);
+        assert(stream.gcount()==512);
+        info.mib=999;
+        assert(spd::decode(bytes.data(),bytes.size(),info)==expected);
+        assert(info.mib==mib && info.ranks==ranks && info.device_width==width &&
+               info.tck_ps==tck && info.rate==rate);
+    };
+    variant("2rx8",spd::Status::ok,16384,2,8,625,3200);
+    variant("1rx16",spd::Status::ok,4096,1,16,833,2401);
+    variant("2rx16",spd::Status::ok,4096,2,16,1250,1600);
+    for (const char* name:{"rank3","x4","ecc","density"})
+        variant(name,spd::Status::organization);
+    for (const char* name:{"timebase","too_fast","too_slow"})
+        variant(name,spd::Status::timing);
+    std::cout<<"Independent CRC-valid layout controls: 3 positive, 7 rejected subset/timing variants\n";
     std::cout<<"ACK/NACK selector variants, bounded stuck-clock and ten transport counterexamples, thirteen length/schema/CRC counterexamples passed.\n";
 }
