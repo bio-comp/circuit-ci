@@ -23,6 +23,14 @@ const field = id => document.getElementById(id);
 const enc = new TextEncoder();
 const hex = bytes => Array.from(bytes, b=>b.toString(16).padStart(2,"0")).join("");
 let active=false;
+const transactionDeadline=5000, cleanupDeadline=3000;
+// A deadline limits UI waiting, not the lifetime of the underlying operation.
+async function within(promise, ms) {
+ let timer;
+ try {
+   return await Promise.race([promise, new Promise(resolve=>{timer=setTimeout(()=>resolve(false),ms);})]);
+ } finally { clearTimeout(timer); }
+}
 async function run(mode) {
  const buttons = [...document.querySelectorAll("button")];
  const status = field("status"), network = field("ssid").value, key = field("key").value;
@@ -35,12 +43,13 @@ async function run(mode) {
  active=true;
  buttons.forEach(b=>b.disabled=true);
  status.textContent="Waiting for device confirmation.";
- let port, rd, wr, timer, confirmed=false;
+ let port, rd, wr, task, opened=false, stopped=false, confirmed=false;
  try {
    const id=hex(crypto.getRandomValues(new Uint8Array(16)));
    const command=mode==="wifi" ? "wifi "+hex(enc.encode(network))+" "+hex(enc.encode(key)) : mode;
    const expected=({wifi:"SAVED",wired:"WIRED",forget:"FORGOTTEN"})[mode];
    port=await navigator.serial.requestPort(); await port.open({baudRate:115200});
+   opened=true;
    rd=port.readable.getReader(); wr=port.writable.getWriter();
    const decoder=new TextDecoder(); let buffer="";
    await new Promise(resolve=>setTimeout(resolve,1100));
@@ -48,7 +57,7 @@ async function run(mode) {
      // A fresh @ frame discards any incomplete preceding request. Only this
      // transaction's random ID can confirm its result.
      await wr.write(enc.encode("@"+id+" "+command+"\n"));
-     while(true) {
+     while(!stopped) {
        let pos;
        while((pos=buffer.indexOf("\n"))>=0) {
          const line=buffer.slice(0,pos).replace(/\r$/,"");
@@ -58,29 +67,55 @@ async function run(mode) {
          return false;
        }
        const chunk=await rd.read();
-       if(chunk.done) return false;
+       if(stopped || chunk.done) return false;
        buffer+=decoder.decode(chunk.value,{stream:true});
        if(buffer.length>4096) return false;
      }
+     return false;
    }
-   confirmed=await Promise.race([
-     transaction(), new Promise(resolve=>{timer=setTimeout(()=>resolve(false),5000);})
-   ]);
-   if(!confirmed) throw Error("unconfirmed");
-   status.textContent=mode==="wifi" ? "Settings saved. Check the display for association and an IP address." :
-     mode==="wired" ? "Ethernet selected. Unplug USB before reconnecting PoE." :
-     "Saved Wi-Fi removed from active settings (not a secure flash wipe).";
+   task=transaction();
+   confirmed=await within(task,transactionDeadline);
  } catch {
-   status.textContent="Setting not confirmed. The device may have applied it. Check the port and retry or erase.";
+   // No exception text: it may contain credential-bearing serial data.
  } finally {
-   field("key").value=""; clearTimeout(timer);
-   if(rd){try{await rd.cancel();}catch{} rd.releaseLock();}
-   if(wr){
-     if(!confirmed) {try{await wr.abort();}catch{}}
-     wr.releaseLock();
+   stopped=true;
+   field("key").value="";
+   const outcome=confirmed ? (mode==="wifi" ? "Settings saved. Check the display for association and an IP address." :
+     mode==="wired" ? "Ethernet selected. Unplug USB before reconnecting PoE." :
+     "Saved Wi-Fi removed from active settings (not a secure flash wipe).") :
+     "Setting not confirmed. The device may have applied it.";
+   const recovery=outcome+" USB release unconfirmed. Unplug the USB cable (leave PoE disconnected), close this tab, then reconnect and reopen setup. Do not retry here until USB release is confirmed.";
+   status.textContent=outcome+" Closing USB connection.";
+   function released() {
+     status.textContent=confirmed ? outcome : outcome+" USB released. Retry or erase.";
+     active=false; buttons.forEach(b=>b.disabled=false);
    }
-   if(port){try{await port.close();}catch{}}
-   active=false; buttons.forEach(b=>b.disabled=false);
+   async function releasePort() {
+     try {
+       // Start cancellation of both directions without serially waiting on a
+       // potentially stalled sink. Promise.race does not cancel either.
+       const pending=[];
+       if(rd) pending.push((async()=>rd.cancel())());
+       if(wr && !confirmed) pending.push((async()=>wr.abort())());
+       // A rejected cancellation is not itself proof of release. Wait for
+       // all operations to settle, then release locks and require close().
+       await Promise.allSettled(pending);
+       if(task) await task.catch(()=>{});
+       if(rd) rd.releaseLock();
+       if(wr) wr.releaseLock();
+       if(opened) await port.close();
+       return true;
+     } catch { return false; }
+   }
+   const release=releasePort();
+   if(await within(release,cleanupDeadline)) {
+     released();
+   } else {
+     // The action handler returns promptly, but owns the port until a
+     // successful close. No retry/erase can overlap unresolved ownership.
+     status.textContent=recovery;
+     void release.then(ok=>{if(ok) released();});
+   }
  }
 }
 field("join").onclick=()=>run("wifi");

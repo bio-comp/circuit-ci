@@ -45,7 +45,8 @@ struct Preferences {
         memcpy(p,values.at(k).data(),len);return len;
     }
     size_t putBool(const char* k,bool v){uint8_t b=v;return putBytes(k,&b,1);}
-    bool getBool(const char* k,bool fallback){uint8_t b=0;return getBytes(k,&b,1)==1?b!=0:fallback;}
+    uint8_t getUChar(const char* k,uint8_t fallback){uint8_t b=0;return getBytes(k,&b,1)==1?b:fallback;}
+    bool getBool(const char* k,bool fallback){return getUChar(k,fallback?1:0)==1;}
     size_t putString(const char* k,const char* s){return putBytes(k,s,strlen(s));}
     String getString(const char* k,const char* fallback){
         if(!isKey(k))return fallback;

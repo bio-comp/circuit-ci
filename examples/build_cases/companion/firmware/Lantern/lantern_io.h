@@ -17,7 +17,9 @@ size_t uartLen=0, usbLen=0;
 bool uartOverflow=false, uartCR=false, usbOverflow=false, usbFramed=false;
 bool usbDiscard=false;
 uint32_t setupClock=0;
-bool probeEnabled=false, pingQuery=false, prefsReady=false, settingsFault=false;
+// Runtime authorization is never reconstructed from durable preferences.
+bool probeEnabled=false, probePreferenceFault=false;
+bool pingQuery=false, prefsReady=false, settingsFault=false;
 EchoResult echoResult;
 uint32_t lastPingStart=0, lastPingDone=0, keyClock=0;
 int pendingPing=-1;
@@ -49,7 +51,16 @@ void quarantineModem() {
   last={}; pending={}; echoResult.valid=false; uartLen=0; uartOverflow=false; uartCR=false;
 }
 
+void revokeProbe() {
+  probeEnabled=false;
+  echoResult.valid=false;
+  // A probe already sent cannot be recalled. Do not promote its result
+  // after revocation, even if the user reauthorizes before it completes.
+  if (querying && pingQuery) linkChanged=true;
+}
+
 bool selectWifi(bool enabled) {
+  revokeProbe();
   // Switching transports cannot establish a UART synchronization boundary.
   if (enabled || useWifi || querying) quarantineModem();
   useWifi=false; historyPos=0; historySize=0;
@@ -67,7 +78,7 @@ bool selectWifi(bool enabled) {
 
 void settingsFailed() {
   settingsFault=true;
-  probeEnabled=false;
+  revokeProbe();
   selectWifi(false);
 }
 
@@ -90,8 +101,9 @@ bool forgetConfig() {
   // SDK's AP config. Initialize in flash-persistent mode specifically for
   // erasure; normal provisioning never writes credentials to SDK NVS.
   const bool stopped=selectWifi(false);
-  probeEnabled=false; config={};
+  config={};
   const bool cleared=prefsReady && prefs.clear();
+  probePreferenceFault=!cleared;
   bool erased=false;
   if (stopped) {
     WiFi.persistent(true);
@@ -108,26 +120,35 @@ bool forgetConfig() {
 
 void loadSettings() {
   prefsReady=prefs.begin("lantern",false);
-  config={}; probeEnabled=false;
+  config={}; revokeProbe(); probePreferenceFault=false;
   if (!prefsReady) {settingsFailed(); return;}
   if (prefs.isKey("wifi_cfg")) {
     if (prefs.getBytes("wifi_cfg",&config,sizeof config)!=sizeof config || !validConfig(config)) {
       config={}; settingsFailed(); return;
     }
   }
-  probeEnabled=prefs.getBool("probe",false);
+  // The old "probe" key is a recorded preference, not boot authorization.
   if (!selectWifi(config.enabled!=0)) settingsFailed();
 }
 
 bool toggleProbe() {
   const bool desired=!probeEnabled;
-  echoResult.valid=false;
-  if (!prefsReady || prefs.putBool("probe",desired)!=1 || prefs.getBool("probe",!desired)!=desired) {
-    // Failed persistence never authorizes an active probe.
-    probeEnabled=false; settingsFault=true; return false;
+  revokeProbe(); // revocation is immediate, independent of NVS success.
+  if (useWifi || settingsFault || !prefsReady ||
+      prefs.putBool("probe",desired)!=1 ||
+      prefs.getUChar("probe",0xff)!=static_cast<uint8_t>(desired)) {
+    probePreferenceFault=true;
+    return false;
   }
-  probeEnabled=desired;
+  probePreferenceFault=false;
+  probeEnabled=desired; // explicit current-session authorization only.
   return true;
+}
+
+const char* probeOffLabel() {
+  if (probePreferenceFault) return "Probe off; pref unconfirmed";
+  if (settingsFault) return "Probe off; settings uncertain";
+  return "Gateway probe off (session)";
 }
 
 int hexDigit(char c) {
@@ -238,7 +259,8 @@ void modemLine(uint32_t now,const char* line) {
       const bool timeout=!strcmp(line,"ERROR") && pending.seen==1 && pingTimeout;
       if(!ok && !timeout) {quarantineModem();return;}
       querying=false; lastPingDone=now;
-      if(!linkChanged) echoResult.finish(ok?pendingPing:-1);
+      if(!linkChanged && probeEnabled && !probePreferenceFault && !settingsFault)
+        echoResult.finish(ok?pendingPing:-1);
     } else {quarantineModem();}
     return;
   }
@@ -277,7 +299,7 @@ void serviceModem(uint32_t now) {
   if(modem.available() || uartLen || uartCR || uartOverflow ||
      modemSync!=Sync::synchronized || querying || !elapsed(now,lastQuery,2400)) return;
   pending={}; linkChanged=false; commandEcho=false;
-  pingQuery=!settingsFault && probeEnabled && haveReply && !badReply && !elapsed(now,lastReply,4000) &&
+  pingQuery=!settingsFault && !probePreferenceFault && probeEnabled && haveReply && !badReply && !elapsed(now,lastReply,4000) &&
             last.addressed() && strcmp(last.gateway,"0.0.0.0") && elapsed(now,lastPingStart,15000);
   if(pingQuery) {
     echoResult.begin(last.gateway); pendingPing=-1; pingTimeout=false;

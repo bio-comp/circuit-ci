@@ -66,7 +66,7 @@ void render(uint32_t now) {
     displayText("Source",12,152,mist);
     displayText(useWifi?"Onboard station":"U138 address register",113,152,ink);
     String probe;
-    if (useWifi || !probeEnabled) probe="Gateway probe off";
+    if (useWifi || !probeEnabled || probePreferenceFault || settingsFault) probe=probeOffLabel();
     else if (!valid || !echoResult.valid || elapsed(now,lastPingDone,23000) ||
              strcmp(echoResult.gateway,last.gateway)) probe="Gateway probe pending / stale";
     else if (echoResult.ms<0) probe="No confirmed echo reply";
