@@ -22,3 +22,5 @@ Path(sys.argv[1]).write_bytes(base + upper)
 PYTHON
 "${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -pedantic check.cpp -o "$testdir/check"
 "$testdir/check" "$testdir/fixture.bin"
+"${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -pedantic check_bus.cpp -o "$testdir/check_bus"
+"$testdir/check_bus" "$testdir/fixture.bin"

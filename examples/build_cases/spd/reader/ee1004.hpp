@@ -61,7 +61,7 @@ public:
 template<class Bus> bool select_page(Bus& bus, uint8_t page) {
     // Only volatile page-control addresses 0x36/0x37; no protection commands.
     bool ok = bus.start() && bus.send(static_cast<uint8_t>(0x6c + 2*page)) == Reply::ack;
-    // Microchip 34AA04 NACKs both dummy bytes; ST permits ACK or NACK.
+    // Microchip 34AA04 NACKs both dummy bytes; tolerate ACK variants.
     if (ok) ok = bus.send(0) != Reply::fault && bus.send(0) != Reply::fault;
     const bool ended = bus.stop();
     if (!ok || !ended) return false;

@@ -21,54 +21,66 @@ button{cursor:pointer;background:#9dd8c8;color:#102029}#status{min-height:2.5em}
 <script>
 const field = id => document.getElementById(id);
 const enc = new TextEncoder();
+const hex = bytes => Array.from(bytes, b=>b.toString(16).padStart(2,"0")).join("");
+let active=false;
 async function run(mode) {
  const buttons = [...document.querySelectorAll("button")];
  const status = field("status"), network = field("ssid").value, key = field("key").value;
+ if (active) return;
  if (!navigator.serial) { status.textContent = "Use a Chromium desktop browser on localhost."; return; }
  if (mode==="wifi" && (!network || enc.encode(network).length>32 || enc.encode(key).length<8 ||
      enc.encode(key).length>63 || /[\r\n\0]/.test(network+key))) {
    status.textContent="Check the Wi-Fi name (1–32 bytes) and password (8–63 bytes)."; return;
  }
+ active=true;
  buttons.forEach(b=>b.disabled=true);
- let port, rd, wr, timer;
+ status.textContent="Waiting for device confirmation.";
+ let port, rd, wr, timer, confirmed=false;
  try {
+   const id=hex(crypto.getRandomValues(new Uint8Array(16)));
+   const command=mode==="wifi" ? "wifi "+hex(enc.encode(network))+" "+hex(enc.encode(key)) : mode;
+   const expected=({wifi:"SAVED",wired:"WIRED",forget:"FORGOTTEN"})[mode];
    port=await navigator.serial.requestPort(); await port.open({baudRate:115200});
    rd=port.readable.getReader(); wr=port.writable.getWriter();
    const decoder=new TextDecoder(); let buffer="";
-   async function send(line, expected) {
-     await wr.write(enc.encode(line+"\n"));
-     let expired=false;
-     timer=setTimeout(()=>{ expired=true; rd.cancel().catch(()=>{}); },5000);
-     try {
-       while(true) {
-         let pos;
-         while((pos=buffer.indexOf("\n"))>=0) {
-           const reply=buffer.slice(0,pos).trim(); buffer=buffer.slice(pos+1);
-           if(reply===expected)return;
-           if(reply.startsWith("ERR"))throw Error("The device rejected this setting.");
-         }
-         const chunk=await rd.read();
-         if(chunk.done)throw Error(expired?"Device did not confirm. Check the port and firmware.":"Disconnected.");
-         buffer+=decoder.decode(chunk.value,{stream:true});
-         if(buffer.length>4096)throw Error("Unexpected serial response.");
-       }
-     } finally { clearTimeout(timer); }
-   }
    await new Promise(resolve=>setTimeout(resolve,1100));
-   if(mode==="wifi"){
-     await send("wifi","SSID"); await send(network,"KEY"); await send(key,"SAVED");
-     status.textContent="Settings saved. Check the display for association and an IP address.";
-   } else {
-     await send(mode,mode==="wired"?"WIRED":"FORGOTTEN");
-     status.textContent=mode==="wired"?"Ethernet selected. Unplug USB before reconnecting PoE.":"Saved Wi-Fi removed.";
+   async function transaction() {
+     // A fresh @ frame discards any incomplete preceding request. Only this
+     // transaction's random ID can confirm its result.
+     await wr.write(enc.encode("@"+id+" "+command+"\n"));
+     while(true) {
+       let pos;
+       while((pos=buffer.indexOf("\n"))>=0) {
+         const line=buffer.slice(0,pos).replace(/\r$/,"");
+         buffer=buffer.slice(pos+1);
+         if (!line.startsWith(id+" ")) continue;
+         if (line===id+" "+expected) return true;
+         return false;
+       }
+       const chunk=await rd.read();
+       if(chunk.done) return false;
+       buffer+=decoder.decode(chunk.value,{stream:true});
+       if(buffer.length>4096) return false;
+     }
    }
- } catch(e){ status.textContent=e.message; }
- finally {
+   confirmed=await Promise.race([
+     transaction(), new Promise(resolve=>{timer=setTimeout(()=>resolve(false),5000);})
+   ]);
+   if(!confirmed) throw Error("unconfirmed");
+   status.textContent=mode==="wifi" ? "Settings saved. Check the display for association and an IP address." :
+     mode==="wired" ? "Ethernet selected. Unplug USB before reconnecting PoE." :
+     "Saved Wi-Fi removed from active settings (not a secure flash wipe).";
+ } catch {
+   status.textContent="Setting not confirmed. The device may have applied it. Check the port and retry or erase.";
+ } finally {
    field("key").value=""; clearTimeout(timer);
-   if(rd){try{ await rd.cancel(); }catch{} rd.releaseLock();}
-   if(wr)wr.releaseLock();
+   if(rd){try{await rd.cancel();}catch{} rd.releaseLock();}
+   if(wr){
+     if(!confirmed) {try{await wr.abort();}catch{}}
+     wr.releaseLock();
+   }
    if(port){try{await port.close();}catch{}}
-   buttons.forEach(b=>b.disabled=false);
+   active=false; buttons.forEach(b=>b.disabled=false);
  }
 }
 field("join").onclick=()=>run("wifi");

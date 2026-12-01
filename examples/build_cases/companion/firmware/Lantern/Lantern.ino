@@ -11,126 +11,7 @@
 
 TFT_eSPI lcd;
 TFT_eSprite frame(&lcd);
-HardwareSerial modem(1);
-Preferences prefs;
-ModemReport pending, last;
-constexpr int kRx = 14, kTx = 21;
-constexpr uint16_t night=0x0884, mist=0xB617, turquoise=0x2E94, warm=0xFCE9, ink=0xFFFF;
-uint32_t lastQuery=0, lastReply=0, lastDraw=0, sampleClock=0;
-bool querying=false, haveReply=false, badReply=false, useWifi=false, touchPresent=false;
-bool touchDown=false, keyDown=false;
-int page=0;
-char uartLine[88], usbLine[100], ssid[33];
-size_t uartLen=0, usbLen=0;
-bool uartOverflow=false, usbOverflow=false;
-int setupStep=0;
-uint32_t setupClock=0;
-bool probeEnabled=false, pingQuery=false;
-EchoResult echoResult;
-uint32_t lastPingStart=0, lastPingDone=0, keyClock=0;
-int pendingPing=-1;
-
-uint32_t historyClock=0;
-uint8_t history[24]{};
-size_t historyPos=0, historySize=0;
-
-void selectWifi(bool enabled) {
-  useWifi=enabled; querying=false; badReply=false; haveReply=false;
-  historyPos=0; historySize=0; last={}; pingQuery=false; echoResult.valid=false;
-  if (!enabled) { WiFi.disconnect(true,false); return; }
-  WiFi.persistent(false);
-  WiFi.mode(WIFI_STA);
-  WiFi.setAutoReconnect(true);
-  String network=prefs.getString("ssid","");
-  if (network.length()) WiFi.begin(network.c_str(),prefs.getString("key","").c_str());
-}
-
-void command(char* s) {
-  if (setupStep && elapsed(millis(),setupClock,60000)) setupStep=0;
-  if (setupStep==1) {
-    if (!*s || strlen(s)>32) { setupStep=0; Serial.println("ERR SSID length"); return; }
-    strlcpy(ssid,s,sizeof ssid); setupStep=2; setupClock=millis();
-    Serial.println("KEY"); return;
-  }
-  if (setupStep==2) {
-    setupStep=0;
-    if (strlen(s)<8 || strlen(s)>63) { Serial.println("ERR WPA passphrase length"); return; }
-    // Publish a new configuration only after both fields have been stored.
-    if (!prefs.putBool("wifi",false)) { Serial.println("ERR settings storage"); return; }
-    if (prefs.putString("key",s)!=strlen(s) || prefs.putString("ssid",ssid)!=strlen(ssid) ||
-        !prefs.putBool("wifi",true)) {
-      selectWifi(false); Serial.println("ERR settings storage"); return;
-    }
-    WiFi.disconnect(true,false); selectWifi(true); Serial.println("SAVED"); return;
-  }
-  if (!strcmp(s,"wifi")) { setupStep=1; setupClock=millis(); Serial.println("SSID"); }
-  else if (!strcmp(s,"wired")) {
-    if (!prefs.putBool("wifi",false)) { Serial.println("ERR settings storage"); return; }
-    selectWifi(false); Serial.println("WIRED");
-  }
-  else if (!strcmp(s,"forget")) {
-    if (!prefs.clear()) { Serial.println("ERR settings storage"); return; }
-    probeEnabled=false; WiFi.disconnect(true,true); selectWifi(false);
-    Serial.println("FORGOTTEN");
-  } else if (!strcmp(s,"next")) page=(page+1)%3;
-  else if (*s) Serial.println("Commands: wifi / wired / forget / next");
-}
-
-void serviceUsb() {
-  if (setupStep && elapsed(millis(),setupClock,60000)) { setupStep=0; usbLen=0; }
-  for (int count=0; count<140 && Serial.available();++count) {
-    char c=Serial.read();
-    if (c=='\r') continue;
-    if (c=='\n') {
-      usbLine[usbLen]=0;
-      if (!usbOverflow) command(usbLine); else { setupStep=0; Serial.println("ERR input length"); }
-      memset(usbLine,0,sizeof usbLine); usbLen=0; usbOverflow=false;
-    } else if (c==0 || usbLen>=sizeof usbLine-1) usbOverflow=true;
-    else usbLine[usbLen++]=c;
-  }
-}
-
-void serviceModem(uint32_t now) {
-  if (useWifi) return;
-  if (querying && elapsed(now,lastQuery,pingQuery?4000:1500)) {
-    querying=false;
-    if (pingQuery) { echoResult.finish(-1); lastPingDone=now; }
-    else badReply=true;
-  }
-  if (!querying && elapsed(now,lastQuery,2400)) {
-    while (modem.available()) modem.read();
-    pending={}; uartLen=0; uartOverflow=false;
-    pingQuery=probeEnabled && haveReply && !badReply && !elapsed(now,lastReply,4000) &&
-              last.addressed() && strcmp(last.gateway,"0.0.0.0") && elapsed(now,lastPingStart,15000);
-    if (pingQuery) {
-      echoResult.begin(last.gateway); pendingPing=-1;
-      modem.printf("AT+PING=\"%s\"\r\n",echoResult.gateway); lastPingStart=now;
-    } else modem.print("AT+CIPETH?\r\n");
-    querying=true; lastQuery=now;
-  }
-  while (modem.available()) {
-    char c=modem.read();
-    if (!querying || c=='\r') continue;
-    if (c=='\n') {
-      uartLine[uartLen]=0;
-      if (uartOverflow) pending.invalid=true;
-      if (pingQuery) {
-        if (!strcmp(uartLine,"OK") || !strcmp(uartLine,"ERROR")) {
-          echoResult.finish((!strcmp(uartLine,"OK") && !pending.invalid) ? pendingPing : -1); lastPingDone=now; querying=false;
-        } else if (!strncmp(uartLine,"+PING:",6)) {
-          if (pending.seen) pending.invalid=true;
-          pending.seen=1; pendingPing=pingMilliseconds(uartLine);
-        }
-      } else if (!strcmp(uartLine,"OK")) {
-        querying=false; badReply=!pending.complete();
-        if (!badReply) { last=pending; lastReply=now; haveReply=true; }
-      } else if (!strcmp(uartLine,"ERROR")) { badReply=true; querying=false; }
-      else pending.line(uartLine);
-      uartLen=0; uartOverflow=false;
-    } else if (c==0 || uartLen>=sizeof uartLine-1) uartOverflow=true;
-    else uartLine[uartLen++]=c;
-  }
-}
+#include "lantern_io.h"
 
 bool touch() {
   if (!touchPresent) return false;
@@ -145,13 +26,15 @@ void displayText(const String& s,int x,int y,uint16_t color,int font=2) {
 }
 
 void render(uint32_t now) {
-  bool wifiUp=useWifi && WiFi.status()==WL_CONNECTED && uint32_t(WiFi.localIP())!=0;
+  bool wifiUp=!settingsFault && useWifi && WiFi.status()==WL_CONNECTED && uint32_t(WiFi.localIP())!=0;
   bool expired=haveReply && elapsed(now,lastReply,6500);
-  bool valid=!useWifi && haveReply && !expired && !badReply;
+  bool valid=!settingsFault && !useWifi && haveReply && !expired && !badReply;
   bool addressed=wifiUp || (valid && last.addressed());
   String status;
-  if (useWifi) status=wifiUp ? "Wi-Fi associated" : "Wi-Fi offline";
+  if (settingsFault) status="Settings not confirmed";
+  else if (useWifi) status=wifiUp ? "Wi-Fi associated" : "Wi-Fi offline";
   else if (valid) status=addressed ? "Modem has an address" : "Awaiting address";
+  else if (modemSync==Sync::quarantined) status="UART indeterminate";
   else if (haveReply) status="Modem report stale";
   else status=badReply ? "No valid modem reply" : "Waiting for modem";
 
@@ -211,7 +94,8 @@ void render(uint32_t now) {
 
 void setup() {
   Serial.begin(115200);
-  prefs.begin("lantern",false);
+  modem.begin(9600,SERIAL_8N1,kRx,kTx);
+  loadSettings();
   pinMode(0,INPUT_PULLUP);
   lcd.init(); lcd.setRotation(1); lcd.fillScreen(night);
   lcd.setTextColor(turquoise,night); lcd.drawString("LAN LANTERN",12,42,4);
@@ -224,8 +108,6 @@ void setup() {
   Wire.begin(16,15); Wire.setTimeOut(20);
   pinMode(18,OUTPUT); digitalWrite(18,LOW); delay(10); digitalWrite(18,HIGH); delay(150);
   Wire.beginTransmission(0x38); touchPresent=(Wire.endTransmission()==0);
-  modem.begin(9600,SERIAL_8N1,kRx,kTx);
-  probeEnabled=prefs.getBool("probe",false); selectWifi(prefs.getBool("wifi",false));
   Serial.println("READY");
 }
 
@@ -236,7 +118,7 @@ void loop() {
     bool t=touch(), k=digitalRead(0)==LOW;
     if (k&&!keyDown) keyClock=now;
     if (!k && keyDown && elapsed(now,keyClock,2000) && !useWifi) {
-      probeEnabled=!probeEnabled; prefs.putBool("probe",probeEnabled); echoResult.valid=false; page=1;
+      toggleProbe(); page=1;
       lastDraw=now-350;
     } else if ((t&&!touchDown)||(!k&&keyDown)) { page=(page+1)%3; lastDraw=now-350; }
     touchDown=t; keyDown=k; sampleClock=now;
