@@ -101,6 +101,44 @@ Its exact full source commit was not established (the first compilation was
 during local editing). Older unbound build observations remain in Git history
 and are not candidate qualification evidence.
 
+### R2 source compilation (December 1, 2026)
+
+Source commit `447e117233523fbb484b449db4dd71a16b2dc61b`, tree
+`435cfb29075737cbc7571ec6d65b862b8b3cc088`, was clean for both fresh
+builds. The firmware subtree identities were
+`dc2d14f5b0625a8e9d33f78249ff1e7c760b368d` (Lantern) and
+`4e58e1f262320d264c4e56244dbfdcf58a4708ac` (SPD reader).
+The SPD reader tree is identical to the R1 final source tree; it was
+nevertheless recompiled. The subsequent documentation-only commit adds
+these observations without changing either firmware subtree.
+
+| Target | Toolchain | Program bytes | Global bytes | Application SHA-256 |
+| --- | --- | ---: | ---: | --- |
+| S3 | CLI 1.6.0, ESP32 core 3.2.0, Freenove TFT_eSPI 2.5.43 / Setups 1.3 | 971806 | 47476 | `ea07772518c9d2f055134528b0a48462e0bc818da2695b4dcc9a1db22c9f9003` |
+| C5 | CLI 1.3.1, ESP32 core 3.3.5, U8g2 2.35.30 | 316290 | 18324 | `32dc9f236d0a43197d6e3db7a39c1c8028d43716c8bf95b188b5c9cf8eb13dd4` |
+
+The installed isolated R1 package and library trees were reused; each
+build used a new output directory and `--clean --warnings all`.
+Use the isolated config files and the matching CLI versions described
+above; run from the checkout root:
+
+```bash
+arduino-cli --config-file "$S3_CONFIG" compile --clean --warnings all \
+  --fqbn esp32:esp32:esp32s3:CDCOnBoot=cdc,FlashSize=16M,PSRAM=opi \
+  --build-path "$S3_OUT" examples/build_cases/companion/firmware/Lantern
+arduino-cli --config-file "$C5_CONFIG" compile --clean --warnings all \
+  --fqbn esp32:esp32:XIAO_ESP32C5 \
+  --build-path "$C5_OUT" examples/build_cases/spd/reader
+```
+
+Both commands exited zero. S3 emitted 64 warning lines (including the
+vendor library's missing SPI touch chip select, indentation and
+initializer warnings); C5 emitted 38 warning lines (initializer,
+literal-suffix and unused-code warnings). These are compiler
+observations, not warning-free builds. Distinct C5 artifact hashes
+despite identical firmware inputs do not establish bit reproducibility.
+No device was flashed or energized.
+
 The host suite includes the Arduino core's single-argument `bit` macro
 during SPD header compilation. Target compiles and host tests do not establish
 physical commissioning, and neither target has been flashed in these checks.
