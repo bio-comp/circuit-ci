@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LAN Lantern · USB setup</title>
+<style>
+body{max-width:33rem;margin:8vh auto;padding:1.5rem;background:#102029;color:#f3f6e9;font:1.05rem system-ui}
+h1{font:2.8rem Georgia,serif}label,input,button{display:block;margin:.65rem 0}
+input,button{font:inherit;padding:.7rem;border:1px solid #8acdb8;border-radius:.25rem}input{width:94%;background:#18323c;color:white}
+button{cursor:pointer;background:#9dd8c8;color:#102029}#status{min-height:2.5em}
+</style>
+<h1>LAN Lantern</h1>
+<p>USB setup for a 2.4 GHz WPA personal network. Disconnect the PoE harness and use a USB data cable.</p>
+<label for="ssid">Wi-Fi name</label><input id="ssid" maxlength="32" autocomplete="off">
+<label for="key">Wi-Fi password</label><input id="key" type="password" minlength="8" maxlength="63" autocomplete="off">
+<button id="join">Save Wi-Fi on the display</button>
+<button id="ethernet">Use Ethernet</button>
+<button id="forget">Erase saved Wi-Fi</button>
+<p id="status" role="status"></p>
+<script>
+const field = id => document.getElementById(id);
+const enc = new TextEncoder();
+const hex = bytes => Array.from(bytes, b=>b.toString(16).padStart(2,"0")).join("");
+let active=false;
+const transactionDeadline=5000, cleanupDeadline=3000;
+// A deadline limits UI waiting, not the lifetime of the underlying operation.
+async function within(promise, ms) {
+ let timer;
+ try {
+   return await Promise.race([promise, new Promise(resolve=>{timer=setTimeout(()=>resolve(false),ms);})]);
+ } finally { clearTimeout(timer); }
+}
+async function run(mode) {
+ const buttons = [...document.querySelectorAll("button")];
+ const status = field("status"), network = field("ssid").value, key = field("key").value;
+ if (active) return;
+ if (!navigator.serial) { status.textContent = "Use a Chromium desktop browser on localhost."; return; }
+ if (mode==="wifi" && (!network || enc.encode(network).length>32 || enc.encode(key).length<8 ||
+     enc.encode(key).length>63 || /[\r\n\0]/.test(network+key))) {
+   status.textContent="Check the Wi-Fi name (1–32 bytes) and password (8–63 bytes)."; return;
+ }
+ active=true;
+ buttons.forEach(b=>b.disabled=true);
+ status.textContent="Waiting for device confirmation.";
+ let port, rd, wr, task, opened=false, stopped=false, confirmed=false;
+ try {
+   const id=hex(crypto.getRandomValues(new Uint8Array(16)));
+   const command=mode==="wifi" ? "wifi "+hex(enc.encode(network))+" "+hex(enc.encode(key)) : mode;
+   const expected=({wifi:"SAVED",wired:"WIRED",forget:"FORGOTTEN"})[mode];
+   port=await navigator.serial.requestPort(); await port.open({baudRate:115200});
+   opened=true;
+   rd=port.readable.getReader(); wr=port.writable.getWriter();
+   const decoder=new TextDecoder(); let buffer="";
+   await new Promise(resolve=>setTimeout(resolve,1100));
+   async function transaction() {
+     // A fresh @ frame discards any incomplete preceding request. Only this
+     // transaction's random ID can confirm its result.
+     await wr.write(enc.encode("@"+id+" "+command+"\n"));
+     while(!stopped) {
+       let pos;
+       while((pos=buffer.indexOf("\n"))>=0) {
+         const line=buffer.slice(0,pos).replace(/\r$/,"");
+         buffer=buffer.slice(pos+1);
+         if (!line.startsWith(id+" ")) continue;
+         if (line===id+" "+expected) return true;
+         return false;
+       }
+       const chunk=await rd.read();
+       if(stopped || chunk.done) return false;
+       buffer+=decoder.decode(chunk.value,{stream:true});
+       if(buffer.length>4096) return false;
+     }
+     return false;
+   }
+   task=transaction();
+   confirmed=await within(task,transactionDeadline);
+ } catch {
+   // No exception text: it may contain credential-bearing serial data.
+ } finally {
+   stopped=true;
+   field("key").value="";
+   const outcome=confirmed ? (mode==="wifi" ? "Settings saved. Check the display for association and an IP address." :
+     mode==="wired" ? "Ethernet selected. Unplug USB before reconnecting PoE." :
+     "Saved Wi-Fi removed from active settings (not a secure flash wipe).") :
+     "Setting not confirmed. The device may have applied it.";
+   const recovery=outcome+" USB release unconfirmed. Unplug the USB cable (leave PoE disconnected), close this tab, then reconnect and reopen setup. Do not retry here until USB release is confirmed.";
+   status.textContent=outcome+" Closing USB connection.";
+   function released() {
+     status.textContent=confirmed ? outcome : outcome+" USB released. Retry or erase.";
+     active=false; buttons.forEach(b=>b.disabled=false);
+   }
+   async function releasePort() {
+     try {
+       // Start cancellation of both directions without serially waiting on a
+       // potentially stalled sink. Promise.race does not cancel either.
+       const pending=[];
+       if(rd) pending.push((async()=>rd.cancel())());
+       if(wr && !confirmed) pending.push((async()=>wr.abort())());
+       // A rejected cancellation is not itself proof of release. Wait for
+       // all operations to settle, then release locks and require close().
+       await Promise.allSettled(pending);
+       if(task) await task.catch(()=>{});
+       if(rd) rd.releaseLock();
+       if(wr) wr.releaseLock();
+       if(opened) await port.close();
+       return true;
+     } catch { return false; }
+   }
+   const release=releasePort();
+   if(await within(release,cleanupDeadline)) {
+     released();
+   } else {
+     // The action handler returns promptly, but owns the port until a
+     // successful close. No retry/erase can overlap unresolved ownership.
+     status.textContent=recovery;
+     void release.then(ok=>{if(ok) released();});
+   }
+ }
+}
+field("join").onclick=()=>run("wifi");
+field("ethernet").onclick=()=>run("wired");
+field("forget").onclick=()=>run("forget");
+</script>
+</html>
