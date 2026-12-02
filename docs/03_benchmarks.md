@@ -1,15 +1,132 @@
-# Benchmarks
+# Benchmarks — legacy fixtures and proposed evaluation
 
-Circuit-CI benchmarks compare:
-- Baseline: LLM-only (freeform or weakly constrained)
-- Circuit-CI: constrained edits + lint + staging + routing
+## What actually runs today
 
-Metrics:
-- schema_valid_rate
-- hard_violation_rate
-- bluff_rate (claims success with missing prereqs)
-- staging_pass_rate
-- iterations_to_pass
-- review_friction (# conflicts + # measurements)
+The repository contains **four legacy examples** in
+`benchmarks/golden/psu_cases.yaml` and
+`benchmarks/golden/opamp_cases.yaml`. Two pytest test functions evaluate
+their expected rule identifiers and aggregate statuses. These tests exercise
+the *existing software outputs*, not circuit topology correctness, calibrated
+measurement results, or agreement with physical hardware.
 
-v0 includes a small golden suite; expand to 30+ cases (PSU + opamp).
+The four original input states are preserved. Their legacy expected outcomes
+were corrected to MISSING_DATA: PSU-01 had assumed full input voltage across
+R1, PSU-02 inferred terminal voltage from a target, OP-01 inferred missing
+bias return from a name, and OP-02 inferred absent decoupling from an incomplete
+component list. Expected findings are now checked exactly and in order.
+The new `tests/test_rule_safety.py` suite independently exercises explicit
+conditional clean/overstress/unknown cases, precedence, malformed values,
+and deterministic findings, including the 12 V ideal divider counterexample
+and a generated rating-order property test. See the
+[rule evidence contract](01_architecture.md) for sources and limitations.
+
+## Proposed comparative benchmark — not performed
+
+A future study **could** compare an LLM-only design-proposal baseline against
+a constrained-edit, source-backed Circuit-CI feasibility/verification
+workflow. Neither the LLM-only baseline nor the proposed full Circuit-CI
+workflow has been implemented, measured, or compared in this repository.
+There are **no empirical performance claims** to report.
+
+Candidate metrics, all **unimplemented** as benchmark computations:
+
+- `schema_valid_rate` — proportion satisfying a defined schema
+- `hard_violation_rate` — independently established hard constraints violated
+- `bluff_rate` — unsupported success claims despite missing prerequisites
+- `staging_pass_rate` — qualified simulation-stage pass rate
+- `iterations_to_pass` — count under a defined acceptance policy
+- `review_friction` — defined number of conflicts and required measurements
+
+Expanding to 30+ cases is a proposal, not a completed benchmark. Any future
+benchmark must establish independently grounded known-good and known-bad
+cases, measurement provenance and non-vacuous acceptance criteria.
+
+## Research coverage command
+
+Run the bundled **synthetic** example from the repository root:
+
+```bash
+uv run --locked python -m circuit_ci.coverage_gate --policy benchmarks/coverage/policy.json --manifest benchmarks/coverage/manifest.json --receipts benchmarks/coverage/receipts.json
+```
+
+A trusted caller supplies a fresh run ID, exact subject and revision, and a
+nonempty policy listing every mandatory claim/source pair. The policy owner
+assigns stable source identities that identify the document and revision.
+Supply observed receipts through a separate, access-controlled channel from the
+collector. The agent can supply the manifest. If the agent can author or replay
+all three inputs, this command offers no independent evidence of live access.
+
+The live source applicability ledger classifies sources as REQUIRED,
+SUPPLEMENTARY or NOT APPLICABLE with task-specific reasons. It is a minimum
+source floor, not a whitelist. Its independently selected mandatory positive
+claim/source obligations are supplied as the policy; the command does not
+derive or assess that policy. The manifest is intentionally a **closed packet
+projection** of those pairs: every additional claim/source pair, including a
+supplementary source for an existing required claim, is rejected as outside
+policy. Keep additional research evidence and the full applicability ledger
+available separately for engineering review; do not discard them to make the
+packet pass. The collector log may contain unselected receipts. A completed
+negative search may satisfy a search obligation in the applicability ledger
+but cannot supply evidence for a positive claim in this packet.
+
+For each pair, the checker matches the run, subject, revision, source, receipt
+ID, SHA-256 of the preserved UTF-8 body text, and literal passage. Hash the
+collector's exact text extraction, including whitespace. Record the actual
+source identity after redirects. Preserve the original artifact and extraction
+method separately when verification depends on images, PDFs or tables. Partial
+reads, blocked requests, negative searches, citations alone and self-reports
+leave required coverage incomplete. The checker cannot authenticate authors,
+authorize exclusions, infer relevance or verify that a passage supports a claim.
+An independent reviewer still evaluates applicability, source-to-claim support,
+conflicts and meaning. A literal passage may be present in a negated statement;
+additional contradictory captures may coexist with a matching selected receipt.
+A matching packet under a narrowed trusted policy does not establish that the
+policy adequately covers the wider investigation. The offline command neither
+authenticates the retrieval channel nor adjudicates these semantic limitations.
+
+Exit **0** reports `COVERAGE_MET`. Exit **1** reports `COVERAGE_INCOMPLETE`
+with per-claim/source reasons. Exit **2** denotes invalid input or usage. Invalid structured evidence reports
+machine-readable INVALID_INPUT; argument usage errors follow argparse's
+usage/error output.
+COVERAGE_MET establishes only coverage and consistency of the submitted packet
+under the trusted policy and receipt-channel assumptions. It is not a verdict on
+the completeness of the entire research investigation or hardware qualification.
+Physical qualification requires its own procedures and measurements.
+
+## Two embedded build cases
+
+The examples under `examples/build_cases/` contain separate display and SPD reader
+sketches, host-side protocol tests and a replay against the installed `cci` reporter.
+Run these from a checkout with the project's locked Python environment. The host tests
+require a C++17 compiler, Bash, Node.js and Python 3 and use synthetic inputs.
+
+```bash
+bash examples/build_cases/check-hosts.sh
+uv run --locked python examples/build_cases/replay.py
+```
+
+The display parser requires three distinct IPv4 configuration fields. The sketch
+accepts a reading only after the UART modem completes its response. Its U138 source
+describes its own interface. Cached addresses do not establish a live route or
+visibility into other switch ports. An offline Proxmox guest-card oracle checks permission-filtered synthetic responses
+and a 60-second freshness boundary. Its transport result and status are test
+inputs. It performs no network I/O and adds no telemetry screen to the device.
+The SPD reader exercises page selection, read
+pointers, two full reads and two CRCs. Its synthetic 4,096 MiB, 1Rx8 fixture declares
+833 ps tCK. Its DRAM array remains untested even when every host assertion passes.
+
+The replay projects nine display requirements and ten SPD requirements onto the legacy
+PSU input. Each input declares a missing prerequisite. The expected software verdict
+for this projection is `MISSING_DATA`. The command prints case ID, input SHA-256,
+reporter exit code and status. Its own exit code is 0 for agreement on all cases, 1
+for any unexpected verdict, or 2 if the reporter or its output cannot be used.
+Main revision `bb15beaaadab615c026784e2f67c9aa01ca53755` returned `AUTO_PASS`
+and shell exit 0 on all 19. This was a historical rule defect, corrected by Issue #2.
+Current main requires MISSING_DATA; reporter exit 0 means execution succeeded, not
+electrical approval. Issue #12 owns future process-level gate semantics. These projections contain no electrical netlist,
+power measurement, genuine network telemetry or captured DIMM data.
+
+See issues [#23](https://github.com/bio-comp/circuit-ci/issues/23) and
+[#6](https://github.com/bio-comp/circuit-ci/issues/6) for engineering acceptance.
+Physical build commissioning, native design packs and secure service telemetry remain
+separate work.

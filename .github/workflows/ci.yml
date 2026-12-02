@@ -1,0 +1,78 @@
+name: Quality
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  quality:
+    name: quality-py${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.13"]
+    env:
+      # Pin every uv invocation in this job, not merely the initial sync.
+      UV_PYTHON: ${{ matrix.python-version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - name: Install Python
+        run: uv python install ${{ matrix.python-version }}
+      - name: Resolve locked environment
+        run: uv sync --locked --python ${{ matrix.python-version }}
+      - name: Assert effective Python interpreter
+        run: uv run --locked python scripts/assert-python-version.py ${{ matrix.python-version }}
+      - name: Verify lock freshness
+        run: uv lock --check
+      - name: Lint
+        run: uv run --locked ruff check .
+      - name: Format
+        run: uv run --locked ruff format --check .
+      - name: Type check
+        run: uv run --locked mypy circuit_ci scripts/check-docs-output.py examples/build_cases/replay.py
+      - name: Test and branch coverage
+        run: uv run --locked pytest --randomly-seed=42 --cov=circuit_ci --cov-branch --cov-report=term-missing
+      - name: Test embedded examples with synthetic inputs
+        if: matrix.python-version == '3.13'
+        run: bash examples/build_cases/check-hosts.sh
+      - name: Replay embedded case verdicts
+        run: uv run --locked python examples/build_cases/replay.py
+      - name: Verify CLI entrypoints
+        run: |
+          uv run --locked cci --help
+          uv run --locked circuitci --help
+      - name: Build
+        run: uv build --python ${{ matrix.python-version }}
+
+  documentation:
+    name: documentation
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      UV_PYTHON: "3.13"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
+      - name: Install Python
+        run: uv python install 3.13
+      - name: Resolve locked environment
+        run: uv sync --locked --python 3.13
+      - name: Assert effective Python interpreter
+        run: uv run --locked python scripts/assert-python-version.py 3.13
+      - name: Verify lock freshness
+        run: uv lock --check
+      - name: Build documentation
+        run: uv run --locked zensical build --clean
+      - name: Verify generated documentation files
+        run: uv run --locked python scripts/check-docs-output.py
