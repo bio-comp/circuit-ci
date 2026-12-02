@@ -1,47 +1,46 @@
 # Circuit-CI — Agent Guidance
 
-Applies to `bio-comp/circuit-ci` (Python package `circuit_ci`). This file sets **engineering boundaries**, not a duplicate backlog, specification, or session log. Scale checks to the change.
+Applies to `bio-comp/circuit-ci` (Python package `circuit_ci`). This tracked root file sets engineering boundaries, not a duplicate backlog, specification, or session log.
 
 ## Sources of authority
 
-- **Implemented behavior:** current repository code, README/docs, tests, and exact GitHub Issue/PR revisions. A planned feature is not a shipped capability.
-- **Inventory:** live Google Drive `electronics_lab_setup.md` controls ownership, status, quantities, tools, and kit allocation.
-- **Research:** live Drive `SOURCE_INDEX.md` routes sources; exact manufacturer documentation and applicable standards control consequential specifications. `PROJECT_CANONICAL_FILES.md` defines authority boundaries. Resolve exact private Drive identities via authorized local configuration or the owner; do not publish private IDs, raw snapshots or credentials. For consequential research follow the live index's applicability and source-coverage execution gate; report inaccessible required sources.
-- **No fabricated state:** discussions and orders do not establish ownership; a source, datasheet, simulation, or marketing claim does not establish measured operation. Do not create competing canonicals or write purchases/inventory without authorization.
+- **Implementation:** GitHub code, tests, maintained README/docs, Issues, PRs and CI own executable contracts and review history. A planned feature is not a shipped capability.
+- **Shared lab:** live Google Drive `electronics_lab_setup.md` owns physical inventory, lifecycle, quantities, storage and shared capability. Registered build-specific `PROJECT.md` files own requirements, design, allocation, commissioning and measured acceptance; the Electronics Projects portfolio README owns portfolio governance.
+- **Research:** the live `PROJECT_CANONICAL_FILES.md` resolves authorities and the registered `SOURCE_INDEX.md` owns source selection, minimum consultation and evidence governance. Read applicable live authorities through authorized private access; use exact manufacturer documentation and applicable standards for consequential specifications. Record actual in-task source-body reads, applicability, freshness, provenance and missing mandatory evidence. A policy, citation or agent self-report is not proof of consultation.
+- **Privacy and state:** resolve private identities via authorized Project configuration or the owner; never publish private IDs/URLs, personal paths, credentials, network details, private inventory or build records. Use sanitized public fixtures. Discussion, orders and design selection do not establish ownership or qualification; do not create competing canonicals.
 
 ## Verification invariants
 
-- Preserve typed `CircuitState`/`ProposedChange` validation, explicit verdict semantics, rule-pack/staging separation, and the interfaces actually present in the code.
-- Given the same versioned inputs and evidence snapshot, results must be reproducible. Record freshness and provenance for changing inventory, prices, supplier data, and measurements.
-- A hard failure remains a failure; missing critical data must use the applicable implemented non-pass/review verdict rather than a misleading pass. Do not weaken checks or goldens to make a change green. Golden regression parity is not proof of electrical correctness.
-- Test material rules with positive and discriminating negative/missing-evidence cases. Report what a passing test really establishes.
+- Current Pydantic state/edit/result models and experimental scoped PSU/op-amp rules evaluate declared caller evidence, not independently verified connectivity or measurements. Strict outer/nested state ingress, independently derived state identity, typed connectivity and applied-edit verification remain incomplete under [#3](https://github.com/bio-comp/circuit-ci/issues/3). Acceptance of `ProposedChange` does not apply its edits.
+- Preserve [#2](https://github.com/bio-comp/circuit-ci/issues/2): HARD_FAIL takes precedence; incomplete coverage or MISSING_DATA precedes conflict and marginal review; no applicable/evaluated checks or unresolved prerequisites cannot pass. Reject ambiguous YAML (including duplicate keys and merge instructions) before evaluation. See [architecture](docs/01_architecture.md) and [CLI](docs/02_cli.md).
+- AUTO_PASS means all mandatory checks in the selected experimental pack completed without findings under supplied conditions, not design safety or function. A successful current CLI process exit (even for HARD_FAIL) is reporting success only; parse the verdict. [#12](https://github.com/bio-comp/circuit-ci/issues/12) owns future fail-closed process-exit semantics.
+- [#22](https://github.com/bio-comp/circuit-ci/issues/22) implements offline mandatory positive-claim policy/manifest/collector-receipt consistency validation. COVERAGE_MET is conditional on independent trusted inputs; it cannot establish authenticated live retrieval, semantic support, research completeness, conflict resolution or hardware acceptance. Preserve additional evidence outside the closed packet. Trusted retrieval/receipt production belongs to [#26](https://github.com/bio-comp/circuit-ci/issues/26); broader research validity and governance belong to [#15](https://github.com/bio-comp/circuit-ci/issues/15). See [README](README.md) and [coverage documentation](docs/03_benchmarks.md#research-coverage-command).
+- Record exact inputs, versions, evidence and reproducible results. Test material rules with positive and discriminating negative/missing-evidence controls. Never weaken checks or goldens to manufacture a pass.
 
 ## Feasibility before hardware implementation
 
 For a proposed physical device or consequential hardware change:
 
-1. **Requirements first:** intended functions, conditions, performance, safety, size, portability, budget, and falsifiable acceptance criteria.
-2. **Qualified reuse first:** check usable **OWNED** inventory by exact part/quantity/condition and role; don't count ordered, unavailable, reserved, incompatible, or unverified stock. Bench instruments are not automatically part of the finished product.
-3. **Exact compatibility:** maker/MPN/revision, power/logic levels, pinout, exposed peripherals, memory/PHY, SDK/driver/firmware maturity, debug and recovery. An MCU data-sheet feature does not qualify an arbitrary development board.
-4. **Constructibility:** complete BOM and obtainable mating parts; PCB/fabrication and assembly; soldering/hot-air/microscope capability; interconnects, enclosure fit and access, power, ESD, thermal limits, and test equipment.
-5. **Alternatives and cost:** compare realistic reuse-first, lowest incremental cash, and best lifecycle/staged options when viable. Include delivered cost, time, rework risk, kit opportunity cost, and upgrade value. Do not invent alternatives.
-6. **Acceptance plan:** instruments, expected results, limits, known-good/known-bad controls, and physical measurements. Missing evidence on a critical axis blocks a build-readiness claim for the affected scope; use the actual implemented verdict contract, not an invented status.
+1. **Requirements first:** functions, conditions, performance, safety, size, portability, budget and falsifiable acceptance criteria.
+2. **Qualified reuse first:** check usable OWNED inventory by exact part/quantity/condition and role; don't count ordered, reserved, incompatible or unverified stock. Bench instruments are not automatically part of the finished product.
+3. **Exact compatibility:** maker/MPN/revision, power/logic levels, pinout, exposed peripherals, memory/PHY, SDK/driver/firmware maturity, debug and recovery. An MCU feature does not qualify an arbitrary board.
+4. **Constructibility:** complete obtainable BOM and mating parts; fabrication, assembly/rework, interconnects, enclosure fit/access, power, ESD, thermal limits and test equipment.
+5. **Alternatives and cost:** compare viable reuse-first, lowest incremental cash and lifecycle/staged options; include delivered cost, time, rework risk, kit opportunity cost and upgrade value.
+6. **Acceptance plan:** instruments, limits, expected results, known-good/known-bad controls and physical measurements. Missing essential evidence blocks the affected build-readiness claim.
 
-Keep electrical feasibility, sourcing, mechanical/thermal readiness, and physical validation separate. Owning contracts: GitHub Issues [#5](https://github.com/bio-comp/circuit-ci/issues/5), [#6](https://github.com/bio-comp/circuit-ci/issues/6), [#7](https://github.com/bio-comp/circuit-ci/issues/7), [#16](https://github.com/bio-comp/circuit-ci/issues/16), and [#17](https://github.com/bio-comp/circuit-ci/issues/17).
+Keep feasibility axes separate. Owning contracts: [#5](https://github.com/bio-comp/circuit-ci/issues/5), build cases [#6](https://github.com/bio-comp/circuit-ci/issues/6) and [#23](https://github.com/bio-comp/circuit-ci/issues/23), sourcing/constructibility [#7](https://github.com/bio-comp/circuit-ci/issues/7), [#16](https://github.com/bio-comp/circuit-ci/issues/16) and [#17](https://github.com/bio-comp/circuit-ci/issues/17).
 
 ## Evidence after implementation
 
-- **Software tests/pack checks** prove the exercised software property; **ERC/DRC** checks specific structural rules; **simulation** covers stated models and conditions.
-- **Sourcing/fit checks** establish time-scoped procurement and geometry evidence; **assembly inspection** covers observed workmanship; **bench tests** measure one physical hardware revision under documented setup and uncertainty.
-- Never promote one level into another. Preserve source/revision, limitations, contradictory findings, negative controls, and next verification actions. **Final physical acceptance requires the build-specific acceptance criteria to be met by measurements and inspection of the actual revision.** It is not a prerequisite for closing bounded software-only work.
+- Software tests/pack checks and synthetic host/reporter replay establish only exercised software properties; CAD/ERC/DRC checks specific modeled structural rules; simulation covers stated models and conditions.
+- Sourcing/fit checks establish time-scoped procurement and geometry evidence; assembly inspection covers observed workmanship; bench measurements concern the actual hardware revision under documented conditions and uncertainty.
+- Never promote one evidence level into another. Preserve provenance, limitations, conflicts, negative controls and remaining tests. Physical acceptance requires the registered build's actual inspection and measurements; it is not a prerequisite for closure of bounded software-only work. Do not close full build-case acceptance on software results alone.
 
 ## Repository workflow
 
-- **Issue first:** use existing Issue acceptance; branch/isolate changes; protect dirty worktrees and unrelated files. Store plans in Issues and evidence in PRs, not agent scratchpad directories.
-- **Python/quality:** apply current Python Engineering SDLC and the repository's actual pinned environment. Use appropriate `uv`, Ruff, mypy, pytest/coverage, Hypothesis and domain checks **when established**. Do not treat code or tooling in unmerged PRs as part of the target branch, or prescribe outdated HTTP libraries, irrelevant dependencies or unverified build backends.
-- **Before push:** verify the actual outgoing SHA with relevant non-mutating local checks; disclose missing/skipped checks. Retain independent CI, documentation audits and the accepted Zensical gate when integrated.
-- **Review and integration:** independent review when required; no silent contract change, unsafe license change, merge, force reset, or branch cleanup. CI passing does not authorize merge. For provenance and license rules, verify the actual tracked files and the applicable accepted issue history (including [#1](https://github.com/bio-comp/circuit-ci/issues/1)).
+- **Issue first:** use existing Issue acceptance; isolate changes; preserve dirty worktrees and unrelated files. Plans belong in Issues, evidence in PRs, not scratchpad directories.
+- **Python/quality:** follow current Python Engineering SDLC and the repository's locked environment/configuration. Preserve applicable Pydantic v2, strict typing, reproducible pytest/Hypothesis controls and existing contracts. Do not introduce unrelated dependencies, migrations or unqualified integrations.
+- **Before push:** require the established locked environment and full exact-outgoing-HEAD pre-push qualification, installed prek and complete-ref guard in a standalone clone, Ruff lint/format, strict mypy including maintained replay, nonvacuous seeded pytest with the established branch-coverage gate, embedded C++/JavaScript host controls, real reporter replay, both CLI entry points, clean Zensical build/output validation and package build. Verify supported Python versions and retain independent CI. Use [development docs](docs/development.md), `pyproject.toml`, `.pre-commit-config.yaml`, `scripts/check-before-push.py`, `scripts/install-hooks.py`, `.github/workflows/ci.yml` and [build examples](examples/build_cases/README.md) for maintained commands and scope. Report blockers; do not bypass or narrow gates.
+- **Review and authorization:** audit maintained docs for code consistency and obtain independent review; never use the Codex PR reviewer. Repository instructions, skills and passing checks do not grant external-action authorization. Publication, integration, issue closure and destructive actions require explicit authorization; protect unrelated work and history. Verify provenance and license against tracked files and accepted Issue history (including [#1](https://github.com/bio-comp/circuit-ci/issues/1)).
 
-## Repository-wide guidance
-
-This `AGENTS.md` is a **tracked root repository file**. Keep its requirements consistent with accepted code, issue contracts, and current engineering standards; update it through reviewed repository changes, not private session notes. GitHub Issues/PRs—not `LOCAL_TODO.md` or duplicated session logs—are the durable engineering record.
+Keep this tracked guidance consistent with accepted code and current engineering standards through reviewed repository changes.
