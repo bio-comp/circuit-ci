@@ -17,6 +17,8 @@ from examples.build_cases import replay
         ("unexpected", 1),
         ("bad_json", 2),
         ("wrong_version", 2),
+        ("wrong_content_same_label", 2),
+        ("wrong_label_same_content", 2),
         ("nonzero", 2),
         ("absent", 2),
     ],
@@ -30,16 +32,28 @@ def test_replay_reporter_contract(
     else:
         reporter.write_text(
             f"#!{sys.executable}\n"
-            "import json, sys\n"
+            "import json, subprocess, sys, tempfile\n"
+            "from pathlib import Path\n"
+            "from circuit_ci.core.schemas import CircuitState\n"
+            "from circuit_ci.core.identity import state_identity\n"
             f"mode = {mode!r}\n"
             "state = json.load(open(sys.argv[1]))\n"
             "assert sys.argv[2:] == ['--pack', 'psu']\n"
             "if mode == 'nonzero': sys.exit(7)\n"
             "if mode == 'bad_json': print('not JSON'); sys.exit(0)\n"
             "status = 'AUTO_PASS' if mode == 'unexpected' else 'MISSING_DATA'\n"
-            "version = 'wrong-input' if mode == 'wrong_version' else state['version']\n"
+            "if mode == 'wrong_content_same_label':\n"
+            "    state['missing_prerequisites'] = ['different evidence gap']\n"
+            "    with tempfile.TemporaryDirectory() as d:\n"
+            "        path = Path(d) / 'wrong.json'\n"
+            "        path.write_text(json.dumps(state))\n"
+            "        reporter = Path(sys.executable).with_name('cci')\n"
+            "        sys.exit(subprocess.run([str(reporter), str(path), '--pack', 'psu']).returncode)\n"
+            "version = state_identity(CircuitState.model_validate(state))\n"
+            "if mode == 'wrong_version': version = 'sha256:v1:' + '0'*64\n"
+            "label = 'wrong-label' if mode == 'wrong_label_same_content' else state['version']\n"
             "print(json.dumps(dict(status=status, findings=[], audit=dict("
-            "state_version=version, pack_id='psu', pack_version='fixture'))))\n",
+            "state_version=version, caller_version=label, pack_id='psu', pack_version='fixture'))))\n",
             encoding="utf-8",
         )
         reporter.chmod(0o700)

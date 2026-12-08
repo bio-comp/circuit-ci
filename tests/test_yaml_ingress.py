@@ -65,11 +65,6 @@ def fixture(tmp_path: Path, document: str) -> Path:
             "AUTO_PASS",
         ),
         (
-            "psu",
-            PSU.replace("  output_cap:", "  output_cap: &cap") + "ignored_alias: *cap\n",
-            "AUTO_PASS",
-        ),
-        (
             "opamp",
             OPAMP.replace(
                 "  U1: {", "  U2: {part_id: U2, kind: opamp, value: OPA1656}\n  U1: {"
@@ -188,6 +183,8 @@ MALFORMED_SCALARS = [
     b"!!int '+'",
     b"!!int '_'",
     b"!!float '_'",
+    b"!!float 1e-999",
+    b"1.0e-999",
     b"!!float '+'",
     b"!!int 0b",
     b"!!int 0x",
@@ -251,22 +248,20 @@ def test_malformed_scalar_or_encoding_is_controlled_cli_error(
         ),
         (
             "opamp",
-            OPAMP + "generated_at: !!timestamp 2026-11-26T12:00:00Z\nignored: !!bool TRUE\n",
+            OPAMP + "generated_at: !!timestamp 2026-11-26T12:00:00Z\n",
             "AUTO_PASS",
         ),
         (
             "opamp",
             OPAMP.replace("bias_return: present", "bias_return: absent")
-            + "generated_at: !!timestamp 2026-11-26T12:00:00+01:00\n"
-            "ignored: !!bool off\n",
+            + "generated_at: !!timestamp 2026-11-26T12:00:00+01:00\n",
             "HARD_FAIL",
         ),
         (
             "psu",
             PSU.replace("vin_v: 12", "vin_v: !!int 0xC").replace(
                 "dc_voltage_v: 15", "dc_voltage_v: !!float 1.5e1"
-            )
-            + "ignored: !!timestamp 2026-11-26\n",
+            ),
             "AUTO_PASS",
         ),
     ],
@@ -368,3 +363,32 @@ def test_scalar_adapters_do_not_change_global_safe_loader() -> None:
     # PyYAML's original registry must remain untouched.
     with pytest.raises(KeyError):
         yaml.safe_load("!!bool perhaps")
+
+
+def test_valid_alias_to_unknown_field_is_schema_error(tmp_path: Path) -> None:
+    document = PSU.replace("  output_cap:", "  output_cap: &cap") + "ignored_alias: *cap\n"
+    result = runner.invoke(app, [str(fixture(tmp_path, document))])
+    assert isinstance(result.exception, ValidationError)
+    assert result.exception.errors()[0]["type"] == "extra_forbidden"
+    assert result.stdout == ""
+
+
+def test_supported_scalar_tags_at_parser_boundary() -> None:
+    # The strict state has no boolean/date-only fields. Test the safe parser
+    # independently rather than allowing unrecognized fields through the schema.
+    from datetime import date
+
+    loader = cli_module._StateLoader(
+        "truth: !!bool TRUE\nfalsehood: !!bool off\nday: !!timestamp 2026-11-26\n"
+    )
+    try:
+        node = loader.get_single_node()
+        assert node is not None
+        cli_module._check_yaml_nodes(node)
+        assert loader.construct_document(node) == {
+            "truth": True,
+            "falsehood": False,
+            "day": date(2026, 11, 26),
+        }
+    finally:
+        loader.dispose()

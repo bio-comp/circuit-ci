@@ -66,6 +66,48 @@ def projection(family: str, case: str, prerequisite: str) -> bytes:
     return (json.dumps(model, indent=2, sort_keys=True) + "\n").encode()
 
 
+def expected_identity(family: str, prerequisite: str) -> str:
+    """Independent v1 oracle for these fixed synthetic projections.
+
+    The fixture values are already known; do not call the production state
+    loader or identity implementation to construct this expectation.
+    """
+    components = {
+        key: {
+            "part_id": key,
+            "kind": kind,
+            "value": value,
+            "tolerance_pct": None,
+            "max_voltage": None,
+            "max_current": None,
+            "max_power_watts": None,
+            "notes": None,
+        }
+        for key, (kind, value) in PARTS[family].items()
+    }
+    content = {
+        "schema_version": "v1",
+        "design_intent": INTENT[family],
+        "constraints": {
+            "vin_v": 5.0,
+            "target_v_out": None,
+            "target_i_out": None,
+            "max_ripple_mv": None,
+            "target_gain_db": None,
+            "target_fc_hz": None,
+            "min_phase_margin_deg": None,
+        },
+        "components": components,
+        "netlist_graph": {},
+        "missing_prerequisites": [prerequisite],
+        "rule_evidence": {"divider": None, "output_cap": None, "opamps": {}},
+    }
+    canonical = b"circuit-ci:state:v1\n" + json.dumps(
+        content, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode("utf-8")
+    return "sha256:v1:" + hashlib.sha256(canonical).hexdigest()
+
+
 def main() -> int:
     executable = shutil.which("cci")
     if executable is None:
@@ -93,7 +135,10 @@ def main() -> int:
                 except (OSError, subprocess.TimeoutExpired, ValidationError) as exc:
                     print(f"{case}: reporter error: {exc}", file=sys.stderr)
                     return 2
-                if report.audit.state_version != case:
+                if (
+                    report.audit.state_version != expected_identity(family, prerequisite)
+                    or report.audit.caller_version != case
+                ):
                     print(f"{case}: result belongs to a different input", file=sys.stderr)
                     return 2
                 mismatches += report.status != Status.MISSING_DATA

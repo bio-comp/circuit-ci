@@ -1,10 +1,11 @@
-# Illustrative input for the legacy CLI only. This is NOT a verified circuit.
+# Illustrative v1 state input. This is NOT a verified circuit.
 # No pin-to-net connectivity, loading, or voltage drops are represented.
 # The "12V to 5V divider" design_intent is a label, NOT an established topology.
 # Missing scoped rule evidence produces MISSING_DATA. No verdict is electrical sign-off.
 # CLI process exit may be 0 even when result JSON reports HARD_FAIL (issue #12).
+schema_version: "v1"
 design_intent: "12V to 5V divider"
-version: "demo-1"
+version: "demo-1"  # caller label, not content identity
 constraints:
   vin_v: 12.0
   target_v_out: 5.0

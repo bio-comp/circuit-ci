@@ -1,10 +1,22 @@
 from __future__ import annotations
 
-from datetime import datetime
+import json
+import re
+from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from enum import Enum
-from typing import Any, Dict, List, Literal, Optional
+from math import isfinite
+from typing import Annotated, Any, Dict, List, Literal, Optional, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    field_validator,
+)
 
 
 class Severity(str, Enum):
@@ -22,49 +34,220 @@ class Status(str, Enum):
     MARGINAL_REVIEW = "MARGINAL_REVIEW"  # soft findings require review
 
 
-class ComponentFact(BaseModel):
-    part_id: str
-    kind: str  # resistor, capacitor, diode, regulator, opamp, etc.
-    value: float | str
-    tolerance_pct: Optional[float] = None
-    max_voltage: Optional[float] = None
-    max_current: Optional[float] = None
-    max_power_watts: Optional[float] = None
-    notes: Optional[str] = None
-
-    @field_validator("value", "max_voltage", "max_power_watts", mode="before")
-    @classmethod
-    def reject_boolean_electrical_values(cls, value: object) -> object:
-        if isinstance(value, bool):
-            raise ValueError("boolean is not an electrical value")
-        return value
+# Decimal scalar syntax, not engineering suffixes or implicit units.
+_DECIMAL = re.compile(
+    r"[+-]?(?:\d(?:_?\d)*(?:\.(?:\d(?:_?\d)*)?)?|\.\d(?:_?\d)*)(?:[eE][+-]?\d(?:_?\d)*)?"
+)
+_NONFINITE_TEXT = re.compile(r"[+-]?(?:nan|inf(?:inity)?)", re.IGNORECASE)
 
 
-class CircuitConstraints(BaseModel):
-    vin_v: Optional[float] = None
-    target_v_out: Optional[float] = None
-    target_i_out: Optional[float] = None
-    max_ripple_mv: Optional[float] = None
-    # audio-ish
-    target_gain_db: Optional[float] = None
-    target_fc_hz: Optional[float] = None
-    min_phase_margin_deg: Optional[float] = None
+def _finite_number(value: object) -> float:
+    """Normalize the supported numeric scalar domain to finite binary64."""
+    if type(value) is str:
+        text = value.strip()
+        if _DECIMAL.fullmatch(text) is None:
+            raise ValueError("expected a decimal numeric string without units")
+        try:
+            decimal = Decimal(text)
+            number = float(decimal)
+        except (InvalidOperation, OverflowError) as error:
+            raise ValueError("quantity outside binary64 range") from error
+        if number == 0 and decimal != 0:
+            raise ValueError("nonzero numeric string underflows binary64")
+    elif isinstance(value, (int, float)) and type(value) in (int, float):
+        try:
+            number = float(value)
+        except OverflowError as error:
+            raise ValueError("quantity outside binary64 range") from error
+    else:
+        raise ValueError("expected a finite number, not a boolean or other scalar")
+    if not isfinite(number):
+        raise ValueError("quantity must be finite")
+    return 0.0 if number == 0 else number
 
-    @field_validator("vin_v", mode="before")
-    @classmethod
-    def reject_boolean_voltage(cls, value: object) -> object:
-        if isinstance(value, bool):
-            raise ValueError("boolean is not a voltage")
-        return value
+
+def _strict_number(value: object) -> float:
+    if type(value) not in (int, float):
+        raise ValueError("expected a finite numeric scalar")
+    return _finite_number(value)
 
 
-class ScopedEvidence(BaseModel):
-    """Caller-supplied, not independently authenticated, rule evidence."""
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _utc_timestamp(value: object) -> datetime:
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value)
+    if not isinstance(value, datetime) or value.utcoffset() is None:
+        raise ValueError("timestamp must be timezone-aware ISO 8601 or datetime")
+    try:
+        return value.astimezone(UTC)
+    except OverflowError as error:
+        raise ValueError("timestamp outside supported UTC range") from error
+
+
+def _utf8_text(value: str) -> str:
+    value.encode("utf-8")
+    return value
+
+
+class StateJsonInputError(ValueError):
+    """Malformed or ambiguous UTF-8 JSON, before schema validation."""
+
+
+def _unique_json_mapping(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON mapping key: {key!r}")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(value: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {value}")
+
+
+def _require_closed_validation(
+    strict: bool | None,
+    extra: Literal["allow", "ignore", "forbid"] | None,
+    from_attributes: bool | None = None,
+) -> None:
+    if strict is False or extra not in (None, "forbid") or from_attributes:
+        raise ValueError("permissive or attribute-based state validation is unsupported")
+
+
+Utf8Text = Annotated[str, AfterValidator(_utf8_text)]
+Quantity = Annotated[float, BeforeValidator(_finite_number)]
+Magnitude = Annotated[Quantity, Field(ge=0)]
+UtcTimestamp = Annotated[datetime, BeforeValidator(_utc_timestamp)]
+
+
+class StrictStateModel(BaseModel):
+    """Shared closed schema for all state facts, including nested instances."""
 
     model_config = ConfigDict(
-        extra="forbid", strict=True, str_strip_whitespace=True, validate_assignment=True
+        extra="forbid",
+        strict=True,
+        allow_inf_nan=False,
+        validate_assignment=True,
+        validate_default=True,
+        revalidate_instances="always",
     )
-    source: str = Field(min_length=1)
+
+    @classmethod
+    def model_validate(
+        cls,
+        obj: object,
+        *,
+        strict: bool | None = None,
+        extra: Literal["allow", "ignore", "forbid"] | None = None,
+        from_attributes: bool | None = None,
+        context: object = None,
+        by_alias: bool | None = None,
+        by_name: bool | None = None,
+    ) -> Self:
+        _require_closed_validation(strict, extra, from_attributes)
+        if by_alias is not None or by_name is not None:
+            return super().model_validate(
+                obj,
+                strict=True,
+                from_attributes=False,
+                context=context,
+                by_alias=by_alias,
+                by_name=by_name,
+            )
+        # The closed config already forbids extra fields. Keep ordinary
+        # validation compatible with the declared Pydantic v2 dependency range.
+        return super().model_validate(obj, strict=True, from_attributes=False, context=context)
+
+    @classmethod
+    def model_validate_json(
+        cls,
+        json_data: str | bytes | bytearray,
+        *,
+        strict: bool | None = None,
+        extra: Literal["allow", "ignore", "forbid"] | None = None,
+        context: object = None,
+        by_alias: bool | None = None,
+        by_name: bool | None = None,
+    ) -> Self:
+        _require_closed_validation(strict, extra)
+        # Native Pydantic JSON decoding accepts duplicate keys last-wins.
+        # Preserve the closed ingress contract before model validation.
+        try:
+            raw = json_data if isinstance(json_data, str) else json_data.decode("utf-8")
+            data: object = json.loads(
+                raw,
+                object_pairs_hook=_unique_json_mapping,
+                parse_float=_finite_number,
+                parse_constant=_reject_json_constant,
+            )
+        except ValueError as error:
+            raise StateJsonInputError(str(error)) from error
+        return cls.model_validate(data, context=context, by_alias=by_alias, by_name=by_name)
+
+    @classmethod
+    def model_validate_strings(
+        cls,
+        obj: object,
+        *,
+        strict: bool | None = None,
+        extra: Literal["allow", "ignore", "forbid"] | None = None,
+        context: object = None,
+        by_alias: bool | None = None,
+        by_name: bool | None = None,
+    ) -> Self:
+        raise ValueError("string-only coercion is unsupported for state validation")
+
+    @classmethod
+    def model_construct(cls, _fields_set: set[str] | None = None, **values: object) -> Self:
+        # Pydantic's unchecked constructor discards unknown values for
+        # extra='forbid'; reject before that information can disappear.
+        unknown = values.keys() - cls.model_fields.keys()
+        if unknown:
+            raise ValueError(f"unknown fields in unchecked construction: {sorted(unknown)}")
+        return super().model_construct(_fields_set, **values)
+
+
+class ComponentFact(StrictStateModel):
+    part_id: Utf8Text
+    kind: Utf8Text  # resistor, capacitor, diode, regulator, opamp, etc.
+    value: float | Utf8Text
+    tolerance_pct: Magnitude | None = None
+    max_voltage: Magnitude | None = None
+    max_current: Magnitude | None = None
+    max_power_watts: Magnitude | None = None
+    notes: Utf8Text | None = None
+
+    @field_validator("value", mode="before")
+    @classmethod
+    def normalize_value(cls, value: object, info: ValidationInfo) -> float | str:
+        if isinstance(value, str):
+            if info.data.get("kind") == "resistor":
+                text = value.strip()
+                if _DECIMAL.fullmatch(text) or _NONFINITE_TEXT.fullmatch(text):
+                    return _finite_number(value)
+            return value
+        return _strict_number(value)
+
+
+class CircuitConstraints(StrictStateModel):
+    vin_v: Quantity | None = None
+    target_v_out: Quantity | None = None
+    target_i_out: Quantity | None = None
+    max_ripple_mv: Magnitude | None = None
+    target_gain_db: Quantity | None = None
+    target_fc_hz: Magnitude | None = None
+    min_phase_margin_deg: Quantity | None = None
+
+
+class ScopedEvidence(StrictStateModel):
+    """Caller-supplied, not independently authenticated, rule evidence."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+    source: Utf8Text = Field(min_length=1)
 
 
 class DividerEvidence(ScopedEvidence):
@@ -73,36 +256,36 @@ class DividerEvidence(ScopedEvidence):
 
 class OutputCapEvidence(ScopedEvidence):
     # Only a steady DC operating point, not a target or transient envelope.
-    dc_voltage_v: float = Field(ge=0, allow_inf_nan=False)
+    dc_voltage_v: Annotated[float, BeforeValidator(_strict_number), Field(ge=0)]
 
 
 class OpampEvidence(ScopedEvidence):
     # Scope: all required decoupling and DC bias-return paths of this op amp.
     decoupling: Literal["connected", "absent", "unknown"] = "unknown"
-    decoupling_capacitors: list[str] = Field(default_factory=list)
+    decoupling_capacitors: list[Utf8Text] = Field(default_factory=list)
     bias_return: Literal["present", "absent", "unknown"] = "unknown"
 
 
-class RuleEvidence(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, validate_assignment=True)
+class RuleEvidence(StrictStateModel):
     divider: DividerEvidence | None = None
     output_cap: OutputCapEvidence | None = None
-    opamps: dict[str, OpampEvidence] = Field(default_factory=dict)
+    opamps: dict[Utf8Text, OpampEvidence] = Field(default_factory=dict)
 
 
-class CircuitState(BaseModel):
-    design_intent: str
-    generated_at: datetime = Field(default_factory=datetime.utcnow)
-    version: str  # caller-supplied deterministic hash of inputs
+class CircuitState(StrictStateModel):
+    schema_version: Literal["v1"] = "v1"  # omission is the bounded legacy migration
+    design_intent: Utf8Text
+    generated_at: UtcTimestamp = Field(default_factory=_utc_now)
+    version: Utf8Text  # opaque caller label, not a content identity
 
     constraints: CircuitConstraints = Field(default_factory=CircuitConstraints)
-    components: Dict[str, ComponentFact] = Field(default_factory=dict)
+    components: Dict[Utf8Text, ComponentFact] = Field(default_factory=dict)
 
     # minimal connectivity placeholder for v0
     # Later: pin-level connections and/or imported netlist
-    netlist_graph: Dict[str, List[str]] = Field(default_factory=dict)
+    netlist_graph: Dict[Utf8Text, List[Utf8Text]] = Field(default_factory=dict)
 
-    missing_prerequisites: List[str] = Field(default_factory=list)
+    missing_prerequisites: List[Utf8Text] = Field(default_factory=list)
     rule_evidence: RuleEvidence = Field(default_factory=RuleEvidence)
 
 
@@ -126,10 +309,19 @@ class Finding(BaseModel):
 
 
 class AuditPacket(BaseModel):
-    state_version: str
+    model_config = ConfigDict(
+        extra="forbid",
+        strict=True,
+        validate_assignment=True,
+        validate_default=True,
+        revalidate_instances="always",
+    )
+
+    state_version: str = Field(pattern=r"^sha256:v1:[0-9a-f]{64}$")
+    caller_version: Utf8Text
     pack_id: str
     pack_version: str
-    generated_at: datetime = Field(default_factory=datetime.utcnow)
+    generated_at: UtcTimestamp = Field(default_factory=_utc_now)
 
 
 class LinterResult(BaseModel):

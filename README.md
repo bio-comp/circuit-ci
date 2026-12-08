@@ -12,12 +12,13 @@ mandatory checks in the selected experimental pack completed without findings,
 not that a circuit is safe or functional. See the
 [rule evidence contract](docs/01_architecture.md) and
 [rule safety issue #2](https://github.com/bio-comp/circuit-ci/issues/2).
-The `ProposedChange` argument is accepted but **not applied**; see
+Both packs explicitly reject any non-None `ProposedChange`; edit application is **not supported**. See
 [contract issue #3](https://github.com/bio-comp/circuit-ci/issues/3).
 
 ## Implemented today
 
-- Pydantic v2 circuit-state and result models
+- Strict v1 circuit-state ingress, bounded migration of versionless inputs,
+  timezone-aware audit timestamps and a deterministic content identity
 - Experimental PSU and op-amp rule packs (not physically qualified)
 - Typer `cci` and `circuitci` CLI entry points
 - Four legacy examples plus deterministic conditional-rule regressions
@@ -36,8 +37,9 @@ reporter/gate exit contract is owned by
 Invalid or ambiguous YAML is rejected before rule evaluation; no result is
 written. Mapping keys must be unique strings and YAML merge keys are
 unsupported. See the [CLI YAML input contract](docs/02_cli.md#yaml-input-contract)
-for alias handling, rejected constructs, and remaining outer-state validation
-limitations (#3).
+for alias handling and rejected constructs. The input `version` is an opaque caller
+label; reports now expose a derived `audit.state_version` and separate
+`audit.caller_version`. See the [v1 identity contract](docs/01_architecture.md#state-ingress-and-content-identity-v1).
 
 The original `staging` and `telemetry` files are placeholders.
 
@@ -54,9 +56,11 @@ uv run --locked circuitci --help
 uv run --locked cci docs/example_state_psu.yaml --pack psu
 uv run --locked ruff check .
 uv run --locked ruff format --check .
-uv run --locked mypy circuit_ci scripts/check-docs-output.py
+uv run --locked mypy circuit_ci scripts/check-docs-output.py examples/build_cases/replay.py
 uv run --locked pytest --randomly-seed=42
 uv run --locked pytest --randomly-seed=42 --cov=circuit_ci --cov-branch --cov-report=term-missing
+bash examples/build_cases/check-hosts.sh
+uv run --locked python examples/build_cases/replay.py
 uv run --locked zensical build --clean
 uv run --locked python scripts/check-docs-output.py
 uv build

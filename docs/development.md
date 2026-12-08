@@ -10,8 +10,12 @@ uv lock --check
 uv sync --locked
 uv run --locked ruff check .
 uv run --locked ruff format --check .
-uv run --locked mypy circuit_ci scripts/check-docs-output.py
+uv run --locked mypy circuit_ci scripts/check-docs-output.py examples/build_cases/replay.py
 uv run --locked pytest --randomly-seed=42 --cov=circuit_ci --cov-branch --cov-report=term-missing
+bash examples/build_cases/check-hosts.sh
+uv run --locked python examples/build_cases/replay.py
+uv run --locked cci --help
+uv run --locked circuitci --help
 uv run --locked zensical build --clean
 uv run --locked python scripts/check-docs-output.py
 uv build

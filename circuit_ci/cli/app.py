@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from datetime import date
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Optional
 
@@ -10,7 +11,7 @@ import yaml
 from yaml.constructor import ConstructorError
 from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
 
-from ..core.schemas import CircuitState
+from ..core.schemas import CircuitState, StateJsonInputError
 from ..packs.opamp.pack import lint as lint_opamp
 from ..packs.psu.pack import lint as lint_psu
 
@@ -72,8 +73,13 @@ def _construct_number(loader: yaml.SafeLoader, node: ScalarNode) -> int | float:
         except ValueError as error:
             raise _invalid_scalar(node) from error
     try:
-        return loader.construct_yaml_float(node)
-    except (ValueError, OverflowError) as error:
+        number = loader.construct_yaml_float(node)
+        # Decimal YAML floats must not silently become zero by underflow.
+        # Preserve existing safe-loader sexagesimal conversion semantics.
+        if number == 0 and ":" not in value and Decimal(value.replace("_", "")) != 0:
+            raise _invalid_scalar(node)
+        return number
+    except (ValueError, OverflowError, InvalidOperation) as error:
         raise _invalid_scalar(node) from error
 
 
@@ -109,6 +115,12 @@ def _load_state(path: Path) -> CircuitState:
     except UnicodeDecodeError as error:
         raise typer.BadParameter("input must be valid UTF-8", param_hint="state") from error
 
+    if path.suffix.lower() == ".json":
+        try:
+            return CircuitState.model_validate_json(source)
+        except StateJsonInputError as error:
+            raise typer.BadParameter(str(error), param_hint="state") from error
+
     try:
         loader = _StateLoader(source)
         try:
@@ -126,7 +138,7 @@ def _load_state(path: Path) -> CircuitState:
 
 @app.command()
 def lint(
-    state: Path = typer.Argument(..., exists=True, readable=True, help="CircuitState YAML"),
+    state: Path = typer.Argument(..., exists=True, readable=True, help="CircuitState YAML or JSON"),
     pack: str = typer.Option("psu", help="Pack: psu | opamp"),
     out: Optional[Path] = typer.Option(None, help="Write JSON result to file"),
 ) -> None:

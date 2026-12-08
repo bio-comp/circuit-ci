@@ -38,7 +38,11 @@ def test_cli_emits_parseable_json_without_diagnostics() -> None:
     assert result.exit_code == 0, result.output
     parsed = json.loads(result.stdout)
     assert parsed["audit"]["pack_id"] == "electronics_psu"
-    assert parsed["audit"]["state_version"] == "demo-1"
+    from circuit_ci.cli.app import _load_state
+    from circuit_ci.core.identity import state_identity
+
+    assert parsed["audit"]["state_version"] == state_identity(_load_state(EXAMPLE))
+    assert parsed["audit"]["caller_version"] == "demo-1"
     assert parsed["status"] == "MISSING_DATA"
     assert [f["rule_id"] for f in parsed["findings"]] == [
         "PSU_DIVIDER_TOPOLOGY_UNKNOWN",

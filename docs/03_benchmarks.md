@@ -17,7 +17,9 @@ component list. Expected findings are now checked exactly and in order.
 The new `tests/test_rule_safety.py` suite independently exercises explicit
 conditional clean/overstress/unknown cases, precedence, malformed values,
 and deterministic findings, including the 12 V ideal divider counterexample
-and a generated rating-order property test. See the
+and a generated rating-order property test. The v1 identity regressions
+add independent fixed byte/hash vectors, equivalent input controls and
+malformed/direct-state rejection. See the
 [rule evidence contract](01_architecture.md) for sources and limitations.
 
 ## Proposed comparative benchmark — not performed
@@ -116,9 +118,12 @@ pointers, two full reads and two CRCs. Its synthetic 4,096 MiB, 1Rx8 fixture dec
 833 ps tCK. Its DRAM array remains untested even when every host assertion passes.
 
 The replay projects nine display requirements and ten SPD requirements onto the legacy
-PSU input. Each input declares a missing prerequisite. The expected software verdict
+versionless PSU input, which migrates into the strict v1 schema. Each input declares a missing prerequisite. The expected software verdict
 for this projection is `MISSING_DATA`. The command prints case ID, input SHA-256,
-reporter exit code and status. Its own exit code is 0 for agreement on all cases, 1
+reporter exit code and status. It independently constructs the expected v1
+content identity and checks it and the caller label against each report. A
+report for different content reusing the same label is rejected. Its own exit
+code is 0 for agreement on all cases, 1
 for any unexpected verdict, or 2 if the reporter or its output cannot be used.
 Main revision `bb15beaaadab615c026784e2f67c9aa01ca53755` returned `AUTO_PASS`
 and shell exit 0 on all 19. This was a historical rule defect, corrected by Issue #2.
