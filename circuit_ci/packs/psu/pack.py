@@ -4,8 +4,12 @@ from decimal import Decimal, localcontext
 from fractions import Fraction
 from math import isfinite
 
+from ...core.changes import apply_plan
 from ...core.engine import PackMeta, RuleCheck, build_pack_result, missing
 from ...core.schemas import (
+    ChangePlanV1,
+    ChangeReport,
+    ChangeSnapshot,
     CircuitState,
     CircuitStateV2,
     Finding,
@@ -228,4 +232,15 @@ def lint(state: State, plan: ProposedChange | None = None) -> LinterResult:
         state,
         PACK_V2 if isinstance(state, CircuitStateV2) else PACK,
         (check_divider_resistor_dissipation(state), check_cap_voltage_rating(state)),
+    )
+
+
+def verify_change(state: CircuitStateV2, plan: ChangePlanV1) -> ChangeReport:
+    """Apply a complete typed plan, then independently evaluate each snapshot."""
+    before, after, request, edits = apply_plan(state, plan)
+    return ChangeReport(
+        request,
+        edits,
+        ChangeSnapshot(state=before, result=lint(before)),
+        ChangeSnapshot(state=after, result=lint(after)),
     )

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from enum import Enum
@@ -13,7 +14,9 @@ from pydantic import (
     BaseModel,
     BeforeValidator,
     ConfigDict,
+    Discriminator,
     Field,
+    Tag,
     ValidationInfo,
     field_validator,
     model_validator,
@@ -373,6 +376,60 @@ def validate_state(data: object) -> State:
     return CircuitState.model_validate(data)
 
 
+class SetValueEdit(StrictStateModel):
+    action: Literal["SET_VALUE"]
+    target_part_id: Literal["R1", "R2"]
+    new_value: Annotated[Quantity, Field(gt=0)]
+
+
+class RewireEdit(StrictStateModel):
+    action: Literal["REWIRE"]
+    target_part_id: Literal["R1", "R2"]
+    pin: Literal["1", "2"]
+    from_net: NonblankText
+    to_net: NonblankText
+
+
+def _plan_action(value: object) -> str | None:
+    # Strict from_attributes=False rejects a model at the field-based
+    # discriminator in the locked runtime. Select only the known typed
+    # variants or raw dictionaries, then let their closed schemas revalidate.
+    if isinstance(value, dict):
+        action = value.get("action")
+    elif isinstance(value, (SetValueEdit, RewireEdit)):
+        action = value.action
+    else:
+        return None
+    return action if type(action) is str else None
+
+
+PlanEdit = Annotated[
+    Annotated[SetValueEdit, Tag("SET_VALUE")] | Annotated[RewireEdit, Tag("REWIRE")],
+    Discriminator(_plan_action),
+]
+
+
+class ChangePlanV1(StrictStateModel):
+    edit_version: Literal["v1"]
+    base_state_version: str = Field(pattern=r"^sha256:v2:[0-9a-f]{64}$")
+    source: NonblankText
+    edits: list[PlanEdit] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def unique_targets(self) -> Self:
+        seen: set[tuple[str, str, str | None]] = set()
+        for edit in self.edits:
+            key = (
+                edit.target_part_id,
+                edit.action,
+                edit.pin if isinstance(edit, RewireEdit) else None,
+            )
+            if key in seen:
+                raise ValueError("repeated write to the same value or terminal")
+            seen.add(key)
+        return self
+
+
 class CircuitEdit(BaseModel):
     action: Literal["SET_VALUE", "SWAP_PART", "ADD_PART", "REWIRE"]
     target_part_id: str
@@ -412,6 +469,101 @@ class LinterResult(BaseModel):
     status: Status
     findings: List[Finding] = Field(default_factory=list)
     audit: AuditPacket
+
+
+class AppliedSetValue(StrictStateModel):
+    action: Literal["SET_VALUE"] = "SET_VALUE"
+    target_part_id: Literal["R1", "R2"]
+    old_value: float | Utf8Text
+    new_value: Annotated[Quantity, Field(gt=0)]
+    outcome: Literal["CHANGED", "NO_OP"]
+
+
+class AppliedRewire(StrictStateModel):
+    action: Literal["REWIRE"] = "REWIRE"
+    target_part_id: Literal["R1", "R2"]
+    pin: Literal["1", "2"]
+    old_net: NonblankText
+    new_net: NonblankText
+    outcome: Literal["CHANGED", "NO_OP"]
+
+
+def _applied_action(value: object) -> str | None:
+    if isinstance(value, dict):
+        action = value.get("action")
+    elif isinstance(value, (AppliedSetValue, AppliedRewire)):
+        action = value.action
+    else:
+        return None
+    return action if type(action) is str else None
+
+
+AppliedEdit = Annotated[
+    Annotated[AppliedSetValue, Tag("SET_VALUE")] | Annotated[AppliedRewire, Tag("REWIRE")],
+    Discriminator(_applied_action),
+]
+
+
+class ChangeSnapshot(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    state: CircuitStateV2
+    result: LinterResult
+
+
+class _ChangeReportPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    report_version: Literal["v1"] = "v1"
+    plan: ChangePlanV1
+    edits: list[AppliedEdit]
+    before: ChangeSnapshot
+    after: ChangeSnapshot
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class ChangeReport:
+    """Capture a typed paired report as immutable UTF-8 JSON.
+
+    Each accessor returns a fresh decoded copy. The serialized report is
+    content-bound evidence, not an authenticated statement.
+    """
+
+    _encoded: bytes
+
+    def __init__(
+        self,
+        plan: ChangePlanV1,
+        edits: list[AppliedEdit],
+        before: ChangeSnapshot,
+        after: ChangeSnapshot,
+    ) -> None:
+        payload = _ChangeReportPayload(plan=plan, edits=edits, before=before, after=after)
+        object.__setattr__(self, "_encoded", payload.model_dump_json().encode("utf-8"))
+
+    def _decode(self) -> _ChangeReportPayload:
+        return _ChangeReportPayload.model_validate_json(self._encoded)
+
+    @property
+    def report_version(self) -> Literal["v1"]:
+        return self._decode().report_version
+
+    @property
+    def plan(self) -> ChangePlanV1:
+        return self._decode().plan
+
+    @property
+    def edits(self) -> list[AppliedEdit]:
+        return self._decode().edits
+
+    @property
+    def before(self) -> ChangeSnapshot:
+        return self._decode().before
+
+    @property
+    def after(self) -> ChangeSnapshot:
+        return self._decode().after
+
+    def model_dump_json(self) -> str:
+        return self._encoded.decode("utf-8")
 
 
 class MeasurementStep(BaseModel):
