@@ -121,8 +121,13 @@ The replay projects nine display requirements and ten SPD requirements onto the 
 versionless PSU input, which migrates into the strict v1 schema. Each input declares a missing prerequisite. The expected software verdict
 for this projection is `MISSING_DATA`. The command prints case ID, input SHA-256,
 reporter exit code and status. It independently constructs the expected v1
-content identity and checks it and the caller label against each report. A
-report for different content reusing the same label is rejected. Its own exit
+content identity and checks it, the caller label, and the independently
+expected `electronics_psu` pack identifier against each report. A report for
+different content reusing the same label, or a report from another pack, is
+rejected as unusable. The replay is a behavior regression across revisions,
+not a pack-version compatibility policy: the reporter supplies pack version
+as metadata, but replay does not require an exact version match. Exact-source and runtime
+qualification belong to the maintained local gate. Its own exit
 code is 0 for agreement on all cases, 1
 for any unexpected verdict, or 2 if the reporter or its output cannot be used.
 Main revision `bb15beaaadab615c026784e2f67c9aa01ca53755` returned `AUTO_PASS`

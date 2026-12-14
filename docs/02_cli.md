@@ -33,11 +33,41 @@ collection tags such as `!!omap`, `!!pairs` and `!!set` are rejected.
 A quoted literal string key `"<<"` is not a merge instruction.
 
 Ambiguous mappings, YAML syntax errors, invalid UTF-8, and malformed
-scalar values that fail safe construction are input errors (exit 2,
-diagnostic on stderr, no verdict JSON). Supported explicitly tagged scalars
-retain PyYAML's safe conversion semantics, with decimal float underflow
-rejected. No output file is created or overwritten on input validation
-failure; an existing file is unchanged and must not be mistaken for a result
+scalar values that fail lexical validation or safe construction are input
+errors (exit 2, diagnostic on stderr, no verdict JSON).
+
+Numeric scalars resolved or explicitly tagged as YAML integers or floats
+must satisfy the following syntax before conversion. The existing YAML 1.1
+resolver is unchanged; explicit numeric tags additionally support the
+documented forms below.
+
+- Integers: a single optional leading sign; decimal integers without
+  leading zeroes (except zero itself), leading-zero octal, `0b` binary,
+  `0x` hexadecimal, or base-60 with a positive leading integer group
+  and subsequent one- or two-digit groups from 0 through 59.
+- Floats: a single optional leading sign and a decimal mantissa with at
+  least one digit, with optional decimal point and exponent (optional
+  exponent sign). For base-60 floats, the leading group is a nonnegative
+  decimal integer, subsequent groups are integers from 0 through 59
+  written with one or two digits, and only the final group may have a
+  decimal fraction. Explicit float tags may omit the decimal point, e.g.
+  `!!float 15` or `!!float 0:15`.
+- Preserve YAML digit-group underscore separators in the leading integer
+  and fractional runs and the binary/octal/hexadecimal runs, but require
+  actual digits for a numeric mantissa or base-prefixed integer. Internal
+  signs, out-of-range base-60 groups, embedded whitespace and exponents
+  inside base-60 notation are invalid.
+- Interpret base-60 floats as an exact base-60 integer part plus the final
+  base-10 fraction, then round once to binary64. Decimal and base-60
+  nonzero values that round to zero and finite syntax that overflows to
+  infinity are rejected; legitimate signed zero remains valid and
+  normalizes to zero.
+  Representable subnormals and ordinary finite binary64 rounding remain
+  supported. Non-finite quantities cannot pass state validation.
+
+This numeric contract retains valid supported YAML forms without relying
+on the permissiveness of the upstream scalar constructor. No output file
+is created or overwritten on input validation failure; an existing file is unchanged and must not be mistaken for a result
 of the failed invocation. Both parsers feed the same strict v1 schema.
 Omitting `schema_version` uses the bounded v1 legacy migration; unknown
 outer or nested fields (including a misspelled `missing_prerequisites`) and

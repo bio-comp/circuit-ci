@@ -392,3 +392,112 @@ def test_supported_scalar_tags_at_parser_boundary() -> None:
         }
     finally:
         loader.dispose()
+
+
+# The old loader loses the nonzero tail before validation; use a literal
+# decimal tail, not a float that the test runner has already rounded.
+TINY_BASE60 = "0:0." + "0" * 330 + "1"
+
+
+@pytest.mark.parametrize("entrypoint", ["cci", "circuitci"])
+@pytest.mark.parametrize(
+    "lexeme",
+    [
+        "1.0e-331",
+        "-1.0e-331",
+        TINY_BASE60,
+        "-" + TINY_BASE60,
+        "!!float " + TINY_BASE60,
+        "!!float -" + TINY_BASE60,
+        "!!float -0:-15",
+        "!!float +1:+2.0",
+        "!!float 0:60.0",
+        "!!float 1:2e0",
+        "!!int -1:-15",
+        "!!int 1:60",
+        "!!int --15",
+        "!!int 0x+f",
+        "!!float ' 15 '",
+        "!!float _15",
+    ],
+)
+def test_numeric_lexical_or_underflow_error_before_report(
+    tmp_path: Path, entrypoint: str, lexeme: str
+) -> None:
+    path = fixture(tmp_path, PSU.replace("dc_voltage_v: 15", f"dc_voltage_v: {lexeme}"))
+    output = tmp_path / "result.json"
+    executable = Path(sys.executable).with_name(entrypoint)
+    args = [str(executable), str(path), "--pack", "psu"]
+    for extra in ([], ["--out", str(output)]):
+        result = subprocess.run([*args, *extra], capture_output=True, check=False)
+        assert result.returncode == 2, (lexeme, result.stdout, result.stderr)
+        assert result.stdout == b""
+        assert b"invalid YAML scalar" in result.stderr
+        assert not output.exists()
+    output.write_bytes(b"previous report")
+    result = subprocess.run([*args, "--out", str(output)], capture_output=True, check=False)
+    assert result.returncode == 2 and result.stdout == b""
+    assert output.read_bytes() == b"previous report"
+
+
+@pytest.mark.parametrize(
+    ("lexeme", "expected", "status"),
+    [
+        ("0.0", 0.0, "AUTO_PASS"),
+        ("-0.0", 0.0, "AUTO_PASS"),
+        ("+0:0.0", 0.0, "AUTO_PASS"),
+        ("-0:0.0", 0.0, "AUTO_PASS"),
+        ("0:15.0", 15.0, "AUTO_PASS"),
+        ("+0:15.0", 15.0, "AUTO_PASS"),
+        ("!!float 0:15", 15.0, "AUTO_PASS"),
+        ("!!float 15", 15.0, "AUTO_PASS"),
+        ("!!float 1.5e1", 15.0, "AUTO_PASS"),
+        ("!!int 0xf", 15.0, "AUTO_PASS"),
+        ("!!int 0b1111", 15.0, "AUTO_PASS"),
+        ("!!int 017", 15.0, "AUTO_PASS"),
+        ("1:15", 75.0, "HARD_FAIL"),
+        ("1:15.5", 75.5, "HARD_FAIL"),
+        ("1:2:3.25", 3723.25, "HARD_FAIL"),
+        ("2:5.968559233358270700", 125.96855923335828, "HARD_FAIL"),
+        ("0:0." + "0" * 323 + "5", 5e-324, "AUTO_PASS"),
+        ("!!float +0:15.0_0", 15.0, "AUTO_PASS"),
+    ],
+)
+def test_numeric_yaml_json_equivalent_identity(
+    tmp_path: Path, lexeme: str, expected: float, status: str
+) -> None:
+    path = fixture(tmp_path, PSU.replace("dc_voltage_v: 15", f"dc_voltage_v: {lexeme}"))
+    reference = yaml.safe_load(PSU)
+    reference["rule_evidence"]["output_cap"]["dc_voltage_v"] = expected
+    json_path = tmp_path / "reference.json"
+    json_path.write_text(json.dumps(reference), encoding="utf-8")
+    executable = Path(sys.executable).with_name("cci")
+    reports = []
+    for source in (path, json_path):
+        result = subprocess.run([str(executable), str(source)], capture_output=True, check=False)
+        assert result.returncode == 0, result.stderr
+        reports.append(json.loads(result.stdout))
+    assert reports[0]["status"] == reports[1]["status"] == status
+    assert reports[0]["audit"]["state_version"] == reports[1]["audit"]["state_version"]
+
+
+@pytest.mark.parametrize(("lexeme", "value"), [("-0:15.5", -15.5), ("-1:15", -75.0)])
+def test_negative_base60_is_valid_only_in_signed_domain(
+    tmp_path: Path, lexeme: str, value: float
+) -> None:
+    signed = fixture(tmp_path, PSU.replace("vin_v: 12", f"vin_v: 12, target_gain_db: {lexeme}"))
+    reference = yaml.safe_load(PSU)
+    reference["constraints"]["target_gain_db"] = value
+    json_path = tmp_path / "reference.json"
+    json_path.write_text(json.dumps(reference), encoding="utf-8")
+    executable = Path(sys.executable).with_name("cci")
+    reports = []
+    for source in (signed, json_path):
+        result = subprocess.run([str(executable), str(source)], capture_output=True, check=False)
+        assert result.returncode == 0, result.stderr
+        reports.append(json.loads(result.stdout))
+    assert reports[0]["status"] == reports[1]["status"] == "AUTO_PASS"
+    assert reports[0]["audit"]["state_version"] == reports[1]["audit"]["state_version"]
+    magnitude = fixture(tmp_path, PSU.replace("dc_voltage_v: 15", f"dc_voltage_v: {lexeme}"))
+    result = subprocess.run([str(executable), str(magnitude)], capture_output=True, check=False)
+    assert result.returncode != 0 and result.stdout == b""

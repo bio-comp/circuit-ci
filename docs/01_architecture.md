@@ -53,8 +53,9 @@ Units and domains:
   ambiguous text never establishes a positive ohmic value. The scoped
   COUT terminal magnitude remains a strict nonnegative number, not a string.
   Numbers are stored as finite binary64 nominal quantities; normal rounding
-  applies, and signed zero is normalized to positive zero. Nonzero decimal
-  text that underflows to zero is rejected; numeric objects already rounded
+  applies, and signed zero is normalized to positive zero. Nonzero decimal or base-60
+  numeric text that underflows to zero is rejected; see the
+  [YAML input contract](02_cli.md#yaml-input-contract). Numeric objects already rounded
   by an upstream caller cannot recover their lost precision.
 - Missing or inapplicable scoped evidence remains a non-pass result, with
   independent HARD findings retained. Malformed input gets no verdict.

@@ -26,8 +26,12 @@ all 19 inputs with declared prerequisites returned `AUTO_PASS`. Issue #2 correct
 this behavior. Current main reports `MISSING_DATA` for all 19; reporter process
 exit 0 establishes execution, not electrical approval. The replay exits 0 only
 for expected verdicts bound to the independently derived v1 state identity
-and caller label, 1 for unexpected verdicts, and 2 for unusable reporter
-execution/output (including a report for different content with the same label). Issue #12 owns any future process-level verdict contract.
+caller label, and expected `electronics_psu` pack identifier; 1 for unexpected
+verdicts; and 2 for unusable reporter execution/output (including a different
+input with the same label or a genuine report from another pack). Pack version
+is report metadata, not an exact replay acceptance requirement; the local gate
+qualifies the exact source and installed runtime. Issue #12 owns any future
+process-level verdict contract.
 Host tests and replay are maintained CI and pre-push checks.
 
 ## Compile the network companion

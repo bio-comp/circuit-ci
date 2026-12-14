@@ -141,6 +141,9 @@ def main() -> int:
                 ):
                     print(f"{case}: result belongs to a different input", file=sys.stderr)
                     return 2
+                if report.audit.pack_id != "electronics_psu":
+                    print(f"{case}: result belongs to a different rule pack", file=sys.stderr)
+                    return 2
                 mismatches += report.status != Status.MISSING_DATA
                 print(case, hashlib.sha256(raw).hexdigest(), result.returncode, report.status.value)
     print(f"{mismatches} unexpected verdict(s); all projections require MISSING_DATA.")

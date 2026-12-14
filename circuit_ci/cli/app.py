@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import date
 from decimal import Decimal, InvalidOperation
+from math import isfinite
 from pathlib import Path
 from typing import Optional
 
@@ -61,23 +63,57 @@ def _invalid_scalar(node: ScalarNode) -> ConstructorError:
     return ConstructorError(None, None, f"invalid YAML scalar for {node.tag}", node.start_mark)
 
 
+# Preserve the YAML 1.1 resolver's numeric forms, with the explicitly
+# tagged decimal and base-60 float extensions described in the CLI contract.
+# Validate the original scalar before removing separators or applying signs.
+_YAML_INT = re.compile(
+    r"[+-]?(?:0b_*[01][01_]*|0x_*[0-9a-fA-F][0-9a-fA-F_]*"
+    r"|0[0-7_]*|[1-9][0-9_]*(?::[0-5]?[0-9])*)"
+)
+_YAML_DECIMAL_FLOAT = re.compile(
+    r"[+-]?(?:[0-9][0-9_]*(?:\.[0-9_]*)?|\.[0-9][0-9_]*)(?:[eE][+-]?[0-9]+)?"
+)
+_YAML_BASE60_FLOAT = re.compile(r"[+-]?[0-9][0-9_]*(?::[0-5]?[0-9])+(?:\.[0-9_]*)?")
+_YAML_SPECIAL_FLOAT = re.compile(r"(?:[+-]?\.inf|\.nan)", re.IGNORECASE)
+
+
+def _base60_float(value: str) -> float:
+    """Normalize a lexically checked base-60 scalar with one binary64 rounding."""
+    text = value.replace("_", "")
+    sign = "-" if text.startswith("-") else ""
+    integer, _, fraction = text.lstrip("+-").partition(".")
+    whole = 0
+    for group in integer.split(":"):
+        whole = whole * 60 + int(group)
+    # The fraction is decimal, not base 60. Keep its digits until the final
+    # conversion so the exact nonzero tail cannot vanish during accumulation.
+    number = float(f"{sign}{whole}.{fraction}")
+    if not isfinite(number):
+        raise ValueError("base-60 scalar overflows binary64")
+    if number == 0 and (whole != 0 or fraction.strip("0")):
+        raise ValueError("nonzero base-60 scalar underflows binary64")
+    return number
+
+
 def _construct_number(loader: yaml.SafeLoader, node: ScalarNode) -> int | float:
-    # PyYAML 6.0.4 indexes the scalar after removing underscores and,
-    # for integers, after removing the leading sign.
     value: str = node.value
-    if value.replace("_", "") in {"", "+", "-"}:
-        raise _invalid_scalar(node)
-    if node.tag == "tag:yaml.org,2002:int":
-        try:
-            return loader.construct_yaml_int(node)
-        except ValueError as error:
-            raise _invalid_scalar(node) from error
     try:
+        if node.tag == "tag:yaml.org,2002:int":
+            if _YAML_INT.fullmatch(value) is None:
+                raise ValueError("invalid integer syntax")
+            return loader.construct_yaml_int(node)
+        if _YAML_BASE60_FLOAT.fullmatch(value):
+            return _base60_float(value)
+        if _YAML_SPECIAL_FLOAT.fullmatch(value):
+            # Preserve schema-level rejection of non-finite electrical values.
+            return loader.construct_yaml_float(node)
+        if _YAML_DECIMAL_FLOAT.fullmatch(value) is None:
+            raise ValueError("invalid float syntax")
         number = loader.construct_yaml_float(node)
-        # Decimal YAML floats must not silently become zero by underflow.
-        # Preserve existing safe-loader sexagesimal conversion semantics.
-        if number == 0 and ":" not in value and Decimal(value.replace("_", "")) != 0:
-            raise _invalid_scalar(node)
+        if not isfinite(number):
+            raise ValueError("decimal scalar overflows binary64")
+        if number == 0 and Decimal(value.replace("_", "")) != 0:
+            raise ValueError("nonzero decimal scalar underflows binary64")
         return number
     except (ValueError, OverflowError, InvalidOperation) as error:
         raise _invalid_scalar(node) from error
