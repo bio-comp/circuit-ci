@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+from fractions import Fraction
 
 import pytest
 from hypothesis import given
@@ -239,3 +240,117 @@ def test_nested_mutation_and_unchecked_input_revalidated():
     state.connectivity.nets["N1"][0] = terminal
     with pytest.raises(ValueError):
         state_identity(state)
+
+
+@pytest.mark.parametrize("r1,r2,length,digest,status", VECTORS)
+def test_wired_divider_evaluates_bound_report(r1, r2, length, digest, status):
+    from circuit_ci.packs.psu.pack import lint
+
+    state = schemas.CircuitStateV2.model_validate(fixture(r1, r2))
+    result = lint(state)
+    assert result.status.value == status
+    assert result.audit.state_version == "sha256:v2:" + digest
+    assert result.audit.caller_version == "same"
+    assert result.audit.pack_id == "electronics_psu"
+    assert result.audit.pack_version == "0.0.3"
+    if status == "HARD_FAIL":
+        assert len(result.findings) == 1
+        finding = result.findings[0]
+        assert finding.rule_id == "PSU_RATING_RESISTOR_WATTAGE"
+        assert finding.severity == schemas.Severity.HARD
+        assert finding.message.startswith("R1:")
+        assert "connectivity.nets" in finding.facts_used
+        assert "components.R1.max_power_watts" in finding.facts_used
+        expected = Fraction(12**2 * r1, (r1 + r2) ** 2)
+        assert expected > Fraction(12, 1000)
+        assert float(finding.message.split(" power ")[1].split(" W")[0]) == pytest.approx(
+            float(expected), rel=1e-8
+        )
+    else:
+        assert result.findings == []
+
+
+def test_reversed_logical_pin_orientation_is_valid():
+    from circuit_ci.packs.psu.pack import lint
+
+    raw = fixture()
+    for terminals in raw["connectivity"]["nets"].values():
+        for terminal in terminals:
+            if terminal["part_id"] in ("R1", "R2"):
+                terminal["pin"] = "2" if terminal["pin"] == "1" else "1"
+    state = schemas.CircuitStateV2.model_validate(raw)
+    assert state_identity(state) != BASE_ID
+    assert lint(state).status == schemas.Status.AUTO_PASS
+
+
+@pytest.mark.parametrize("defect", ["rewire", "omit", "short", "load", "no_declaration"])
+@pytest.mark.parametrize("cap_rating", [16, 10])
+def test_unsupported_divider_never_calculates_and_keeps_independent_cap(defect, cap_rating):
+    from circuit_ci.packs.psu.pack import lint
+
+    raw = fixture()
+    nets = raw["connectivity"]["nets"]
+    if defect == "rewire":
+        nets["N1"].append(nets["N2"].pop(1))
+    elif defect == "omit":
+        nets["N2"].pop(1)
+    elif defect == "short":
+        nets["N1"].append(nets["N2"].pop(0))
+    elif defect == "load":
+        raw["components"]["RX"] = {"part_id": "RX", "kind": "resistor", "value": 100}
+        nets["N2"].append({"part_id": "RX", "pin": "1"})
+        nets["N0"].append({"part_id": "RX", "pin": "2"})
+    elif defect == "no_declaration":
+        del raw["rule_evidence"]["divider"]
+    raw["components"]["R1"]["max_power_watts"] = 1e-12
+    raw["components"]["COUT"]["max_voltage"] = cap_rating
+    result = lint(schemas.CircuitStateV2.model_validate(raw))
+    ids = {f.rule_id for f in result.findings}
+    assert "PSU_DIVIDER_TOPOLOGY_UNKNOWN" in ids
+    assert "PSU_RATING_RESISTOR_WATTAGE" not in ids
+    assert "connectivity.nets" in next(
+        f.facts_used for f in result.findings if f.rule_id == "PSU_DIVIDER_TOPOLOGY_UNKNOWN"
+    )
+    if cap_rating == 10:
+        assert result.status == schemas.Status.HARD_FAIL
+        assert "PSU_RATING_CAP_VOLTAGE" in ids
+    else:
+        assert result.status == schemas.Status.MISSING_DATA
+        assert "PSU_RATING_CAP_VOLTAGE" not in ids
+
+
+@pytest.mark.parametrize(
+    "defect", ["cap_at_tap", "wrong_dc", "no_dc", "extra_unassigned", "prerequisite"]
+)
+def test_incomplete_or_contradictory_evidence_blocks_approval(defect):
+    from circuit_ci.packs.psu.pack import lint
+
+    raw = fixture()
+    if defect == "cap_at_tap":
+        raw["connectivity"]["nets"]["N2"].append(raw["connectivity"]["nets"]["N1"].pop(1))
+    elif defect == "wrong_dc":
+        raw["rule_evidence"]["output_cap"]["dc_voltage_v"] = 15
+    elif defect == "no_dc":
+        del raw["rule_evidence"]["output_cap"]
+    elif defect == "extra_unassigned":
+        raw["components"]["RX"] = {"part_id": "RX", "kind": "resistor", "value": 100}
+    elif defect == "prerequisite":
+        raw["missing_prerequisites"] = ["synthetic unresolved"]
+    result = lint(schemas.CircuitStateV2.model_validate(raw))
+    assert result.status == schemas.Status.MISSING_DATA
+    assert not any(f.severity == schemas.Severity.HARD for f in result.findings)
+
+
+def test_v2_pack_boundary_rejects_mutation_and_legacy_edits_and_opamp():
+    from circuit_ci.packs.opamp.pack import lint as opamp
+    from circuit_ci.packs.psu.pack import lint
+
+    state = schemas.CircuitStateV2.model_validate(fixture())
+    with pytest.raises(NotImplementedError):
+        opamp(state)
+    for pack in (lint, opamp):
+        with pytest.raises(NotImplementedError):
+            pack(state, schemas.ProposedChange(edits=[]))
+    state.connectivity.nets["N0"].append(state.connectivity.nets["N1"][0])
+    with pytest.raises(ValueError):
+        lint(state)

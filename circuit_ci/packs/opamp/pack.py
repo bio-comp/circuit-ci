@@ -1,7 +1,16 @@
 from __future__ import annotations
 
 from ...core.engine import PackMeta, RuleCheck, build_pack_result, missing
-from ...core.schemas import CircuitState, Finding, LinterResult, ProposedChange, Severity
+from ...core.schemas import (
+    CircuitState,
+    CircuitStateV2,
+    Finding,
+    LinterResult,
+    ProposedChange,
+    Severity,
+    State,
+    validate_state,
+)
 
 PACK = PackMeta(pack_id="electronics_opamp", version="0.0.2")
 
@@ -100,10 +109,12 @@ def check_bias_return_present(state: CircuitState) -> RuleCheck:
     return _check_paths(state, bias=True)
 
 
-def lint(state: CircuitState, plan: ProposedChange | None = None) -> LinterResult:
+def lint(state: State, plan: ProposedChange | None = None) -> LinterResult:
     if plan is not None:
         raise NotImplementedError("ProposedChange application is not supported")
-    state = CircuitState.model_validate(state)
+    state = validate_state(state)
+    if isinstance(state, CircuitStateV2):
+        raise NotImplementedError("v2 state is supported only by the PSU pack")
     return build_pack_result(
         state, PACK, (check_bias_return_present(state), check_missing_decoupling(state))
     )

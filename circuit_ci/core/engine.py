@@ -3,7 +3,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .identity import state_identity
-from .schemas import AuditPacket, CircuitState, Finding, LinterResult, Severity, Status
+from .schemas import (
+    AuditPacket,
+    CircuitState,
+    CircuitStateV2,
+    Finding,
+    LinterResult,
+    Severity,
+    State,
+    Status,
+)
 
 
 @dataclass(frozen=True)
@@ -49,7 +58,7 @@ def route_findings(findings: list[Finding], *, coverage_complete: bool = False) 
 def build_result(
     *,
     findings: list[Finding],
-    state: CircuitState,
+    state: State,
     pack: PackMeta,
     coverage_complete: bool = False,
 ) -> LinterResult:
@@ -68,9 +77,7 @@ def build_result(
     return LinterResult(status=status, findings=findings, audit=audit)
 
 
-def build_pack_result(
-    state: CircuitState, pack: PackMeta, checks: tuple[RuleCheck, ...]
-) -> LinterResult:
+def build_pack_result(state: State, pack: PackMeta, checks: tuple[RuleCheck, ...]) -> LinterResult:
     findings = [finding for check in checks for finding in check.findings]
     for prerequisite in state.missing_prerequisites:
         findings.extend(
@@ -82,7 +89,7 @@ def build_pack_result(
         )
     # The inherited graph has no typed pin/net meaning. Do not certify a
     # state whose supplied connectivity cannot be reconciled with declarations.
-    if state.netlist_graph:
+    if isinstance(state, CircuitState) and state.netlist_graph:
         findings.extend(
             missing(
                 "STATE_NETLIST_UNSUPPORTED",
@@ -90,6 +97,22 @@ def build_pack_result(
                 "netlist_graph",
             ).findings
         )
+    if isinstance(state, CircuitStateV2):
+        assigned = {
+            (terminal.part_id, terminal.pin)
+            for terminals in state.connectivity.nets.values()
+            for terminal in terminals
+        }
+        for part_id in sorted(state.components):
+            if any((part_id, pin) not in assigned for pin in ("1", "2")):
+                findings.extend(
+                    missing(
+                        "STATE_CONNECTIVITY_INCOMPLETE",
+                        f"{part_id}: both logical terminals require assigned nets",
+                        f"components.{part_id}",
+                        "connectivity.nets",
+                    ).findings
+                )
     return build_result(
         findings=findings,
         state=state,
