@@ -9,6 +9,7 @@ that Circuit-CI currently qualifies hardware.
   `AuditPacket`, and `MeasurementPlan` **schemas**
 - Two deterministic but **unqualified** rule packs (PSU and op-amp)
 - Fail-closed finding/status aggregation and a Typer CLI that emits result JSON
+- Strict v1 state ingress and deterministic content binding (not source authenticity)
 - Four legacy golden examples and scoped rule regression tests
 
 The checks depend on caller-supplied evidence and narrow assumptions; neither `AUTO_PASS` nor a passing
@@ -18,7 +19,7 @@ golden example is evidence of electrical design verification. See
 ## Proposed, not implemented
 
 - A controlled action API that **applies** edits to a prior state. The current
-  `ProposedChange` type exists, but rule-pack `plan` parameters are ignored
+  `ProposedChange` type exists, but non-None rule-pack `plan` parameters are rejected
   ([issue #3](https://github.com/bio-comp/circuit-ci/issues/3)).
 - Connectivity-aware circuit checks and sourced feasibility judgments
 - Actual SPICE staging or simulator execution (present module is a placeholder)

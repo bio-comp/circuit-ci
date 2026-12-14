@@ -6,7 +6,8 @@ establish electrical safety or functional correctness.
 
 ## What is available
 
-The current foundation provides Pydantic circuit-state and result models,
+The current foundation provides strict versioned circuit-state ingress, derived
+state content identity and result models,
 experimental PSU and op-amp rule packs, the `cci` and `circuitci` JSON
 reporters, four legacy golden examples and scoped rule regression tests. The development environment uses
 uv, Ruff, mypy, pytest with branch coverage, and prek.

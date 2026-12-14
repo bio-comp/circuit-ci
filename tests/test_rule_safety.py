@@ -29,7 +29,7 @@ from circuit_ci.core.schemas import (
     Status,
 )
 from circuit_ci.packs.opamp.pack import lint as lint_opamp
-from circuit_ci.packs.psu.pack import check_divider_resistor_dissipation
+from circuit_ci.packs.psu.pack import check_cap_voltage_rating, check_divider_resistor_dissipation
 from circuit_ci.packs.psu.pack import lint as lint_psu
 
 
@@ -112,7 +112,7 @@ def test_aggregation_precedence_and_retention(
         assert route_findings(findings, coverage_complete=complete) == expected
         result = build_result(
             findings=findings,
-            state_version="test",
+            state=state(),
             pack=PackMeta("test", "0"),
             coverage_complete=complete,
         )
@@ -172,16 +172,14 @@ def test_unknown_topology_does_not_calculate() -> None:
     assert not any("power" in f.message for f in result.findings)
 
 
-@pytest.mark.parametrize("bad", [None, 0.0, -1.0, float("nan"), float("inf"), -float("inf")])
+@pytest.mark.parametrize("bad", [None, 0.0, -1.0])
 def test_invalid_input_voltage(bad: float | None) -> None:
     result = lint_psu(divider_state(vin=bad))
     assert result.status == Status.MISSING_DATA
     assert result.findings[0].rule_id == "PSU_MISSING_VIN"
 
 
-@pytest.mark.parametrize(
-    "bad", [0.0, -1.0, float("nan"), float("inf"), "100k", "bad", "1e999", "1e-999"]
-)
+@pytest.mark.parametrize("bad", [0.0, -1.0, "100k", "bad"])
 @pytest.mark.parametrize("part", ["R1", "R2"])
 def test_invalid_resistance(bad: float | str, part: str) -> None:
     sample = divider_state()
@@ -191,7 +189,7 @@ def test_invalid_resistance(bad: float | str, part: str) -> None:
     assert result.findings[0].rule_id == "PSU_DIVIDER_RESISTANCE_INVALID"
 
 
-@pytest.mark.parametrize("bad", [None, 0.0, -1.0, float("nan"), float("inf")])
+@pytest.mark.parametrize("bad", [None, 0.0])
 def test_invalid_power_rating(bad: float | None) -> None:
     result = lint_psu(divider_state(p1=bad))
     assert result.status == Status.MISSING_DATA
@@ -262,7 +260,7 @@ def test_cap_rating_uses_terminal_dc_not_target_and_no_arbitrary_derating() -> N
     assert lint_psu(sample).status == Status.MISSING_DATA
 
 
-@pytest.mark.parametrize("bad", [None, 0.0, -1.0, float("nan"), float("inf")])
+@pytest.mark.parametrize("bad", [None, 0.0])
 def test_cap_invalid_rating(bad: float | None) -> None:
     sample = divider_state()
     sample.components["COUT"].max_voltage = bad
@@ -423,3 +421,48 @@ def test_evidence_assignment_validation() -> None:
     with pytest.raises(ValidationError):
         evidence.source = " "
     assert lint_psu(sample).status == Status.AUTO_PASS
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf")])
+def test_nonfinite_voltage_rejected_at_boundary_and_rule_defensive(bad: float) -> None:
+    with pytest.raises(ValidationError):
+        divider_state(vin=bad)
+    sample = divider_state()
+    sample.__dict__["constraints"] = CircuitConstraints.model_construct(vin_v=bad)
+    check = check_divider_resistor_dissipation(sample)
+    assert not check.complete
+    assert check.findings[0].rule_id == "PSU_MISSING_VIN"
+    with pytest.raises(ValidationError):
+        lint_psu(sample)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), "1e999", "1e-999"])
+@pytest.mark.parametrize("part", ["R1", "R2"])
+def test_invalid_resistance_boundary_and_rule_defensive(bad: float | str, part: str) -> None:
+    sample = divider_state()
+    with pytest.raises(ValidationError):
+        sample.components[part].value = bad
+    sample.components[part] = sample.components[part].model_copy(update={"value": bad})
+    check = check_divider_resistor_dissipation(sample)
+    assert not check.complete
+    assert check.findings[0].rule_id == "PSU_DIVIDER_RESISTANCE_INVALID"
+    with pytest.raises(ValidationError):
+        lint_psu(sample)
+
+
+@pytest.mark.parametrize("bad", [-1.0, float("nan"), float("inf")])
+def test_invalid_rating_boundary_and_rule_defensive(bad: float) -> None:
+    sample = divider_state()
+    with pytest.raises(ValidationError):
+        sample.components["R1"].max_power_watts = bad
+    with pytest.raises(ValidationError):
+        sample.components["COUT"].max_voltage = bad
+    sample.components["R1"] = sample.components["R1"].model_copy(update={"max_power_watts": bad})
+    sample.components["COUT"] = sample.components["COUT"].model_copy(update={"max_voltage": bad})
+    power = check_divider_resistor_dissipation(sample)
+    cap = check_cap_voltage_rating(sample)
+    assert not power.complete and not cap.complete
+    assert power.findings[0].rule_id == "PSU_RESISTOR_WATTAGE_UNKNOWN"
+    assert cap.findings[0].rule_id == "PSU_CAP_VRATING_UNKNOWN"
+    with pytest.raises(ValidationError):
+        lint_psu(sample)

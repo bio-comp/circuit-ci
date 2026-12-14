@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import date
+from decimal import Decimal, InvalidOperation
+from math import isfinite
 from pathlib import Path
 from typing import Optional
 
@@ -10,7 +13,7 @@ import yaml
 from yaml.constructor import ConstructorError
 from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
 
-from ..core.schemas import CircuitState
+from ..core.schemas import CircuitState, StateJsonInputError
 from ..packs.opamp.pack import lint as lint_opamp
 from ..packs.psu.pack import lint as lint_psu
 
@@ -60,20 +63,59 @@ def _invalid_scalar(node: ScalarNode) -> ConstructorError:
     return ConstructorError(None, None, f"invalid YAML scalar for {node.tag}", node.start_mark)
 
 
+# Preserve the YAML 1.1 resolver's numeric forms, with the explicitly
+# tagged decimal and base-60 float extensions described in the CLI contract.
+# Validate the original scalar before removing separators or applying signs.
+_YAML_INT = re.compile(
+    r"[+-]?(?:0b_*[01][01_]*|0x_*[0-9a-fA-F][0-9a-fA-F_]*"
+    r"|0[0-7_]*|[1-9][0-9_]*(?::[0-5]?[0-9])*)"
+)
+_YAML_DECIMAL_FLOAT = re.compile(
+    r"[+-]?(?:[0-9][0-9_]*(?:\.[0-9_]*)?|\.[0-9][0-9_]*)(?:[eE][+-]?[0-9]+)?"
+)
+_YAML_BASE60_FLOAT = re.compile(r"[+-]?[0-9][0-9_]*(?::[0-5]?[0-9])+(?:\.[0-9_]*)?")
+_YAML_SPECIAL_FLOAT = re.compile(r"(?:[+-]?\.inf|\.nan)", re.IGNORECASE)
+
+
+def _base60_float(value: str) -> float:
+    """Normalize a lexically checked base-60 scalar with one binary64 rounding."""
+    text = value.replace("_", "")
+    sign = "-" if text.startswith("-") else ""
+    integer, _, fraction = text.lstrip("+-").partition(".")
+    whole = 0
+    for group in integer.split(":"):
+        whole = whole * 60 + int(group)
+    # The fraction is decimal, not base 60. Keep its digits until the final
+    # conversion so the exact nonzero tail cannot vanish during accumulation.
+    number = float(f"{sign}{whole}.{fraction}")
+    if not isfinite(number):
+        raise ValueError("base-60 scalar overflows binary64")
+    if number == 0 and (whole != 0 or fraction.strip("0")):
+        raise ValueError("nonzero base-60 scalar underflows binary64")
+    return number
+
+
 def _construct_number(loader: yaml.SafeLoader, node: ScalarNode) -> int | float:
-    # PyYAML 6.0.4 indexes the scalar after removing underscores and,
-    # for integers, after removing the leading sign.
     value: str = node.value
-    if value.replace("_", "") in {"", "+", "-"}:
-        raise _invalid_scalar(node)
-    if node.tag == "tag:yaml.org,2002:int":
-        try:
-            return loader.construct_yaml_int(node)
-        except ValueError as error:
-            raise _invalid_scalar(node) from error
     try:
-        return loader.construct_yaml_float(node)
-    except (ValueError, OverflowError) as error:
+        if node.tag == "tag:yaml.org,2002:int":
+            if _YAML_INT.fullmatch(value) is None:
+                raise ValueError("invalid integer syntax")
+            return loader.construct_yaml_int(node)
+        if _YAML_BASE60_FLOAT.fullmatch(value):
+            return _base60_float(value)
+        if _YAML_SPECIAL_FLOAT.fullmatch(value):
+            # Preserve schema-level rejection of non-finite electrical values.
+            return loader.construct_yaml_float(node)
+        if _YAML_DECIMAL_FLOAT.fullmatch(value) is None:
+            raise ValueError("invalid float syntax")
+        number = loader.construct_yaml_float(node)
+        if not isfinite(number):
+            raise ValueError("decimal scalar overflows binary64")
+        if number == 0 and Decimal(value.replace("_", "")) != 0:
+            raise ValueError("nonzero decimal scalar underflows binary64")
+        return number
+    except (ValueError, OverflowError, InvalidOperation) as error:
         raise _invalid_scalar(node) from error
 
 
@@ -83,6 +125,14 @@ def _construct_bool(loader: yaml.SafeLoader, node: ScalarNode) -> bool:
     if value.lower() not in loader.bool_values:
         raise _invalid_scalar(node)
     return loader.construct_yaml_bool(node)
+
+
+def _construct_null(loader: yaml.SafeLoader, node: ScalarNode) -> None:
+    # PyYAML's null constructor discards the scalar text. Check the YAML 1.1
+    # null vocabulary before returning None so malformed evidence is not lost.
+    value: str = loader.construct_scalar(node)
+    if value not in {"~", "null", "Null", "NULL", ""}:
+        raise _invalid_scalar(node)
 
 
 def _construct_timestamp(loader: yaml.SafeLoader, node: ScalarNode) -> date:
@@ -100,6 +150,7 @@ def _construct_timestamp(loader: yaml.SafeLoader, node: ScalarNode) -> date:
 _StateLoader.add_constructor("tag:yaml.org,2002:int", _construct_number)
 _StateLoader.add_constructor("tag:yaml.org,2002:float", _construct_number)
 _StateLoader.add_constructor("tag:yaml.org,2002:bool", _construct_bool)
+_StateLoader.add_constructor("tag:yaml.org,2002:null", _construct_null)
 _StateLoader.add_constructor("tag:yaml.org,2002:timestamp", _construct_timestamp)
 
 
@@ -108,6 +159,12 @@ def _load_state(path: Path) -> CircuitState:
         source = path.read_text(encoding="utf-8")
     except UnicodeDecodeError as error:
         raise typer.BadParameter("input must be valid UTF-8", param_hint="state") from error
+
+    if path.suffix.lower() == ".json":
+        try:
+            return CircuitState.model_validate_json(source)
+        except StateJsonInputError as error:
+            raise typer.BadParameter(str(error), param_hint="state") from error
 
     try:
         loader = _StateLoader(source)
@@ -126,7 +183,7 @@ def _load_state(path: Path) -> CircuitState:
 
 @app.command()
 def lint(
-    state: Path = typer.Argument(..., exists=True, readable=True, help="CircuitState YAML"),
+    state: Path = typer.Argument(..., exists=True, readable=True, help="CircuitState YAML or JSON"),
     pack: str = typer.Option("psu", help="Pack: psu | opamp"),
     out: Optional[Path] = typer.Option(None, help="Write JSON result to file"),
 ) -> None:

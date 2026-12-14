@@ -150,6 +150,9 @@ def check_cap_voltage_rating(state: CircuitState) -> RuleCheck:
 
 
 def lint(state: CircuitState, plan: ProposedChange | None = None) -> LinterResult:
+    if plan is not None:
+        raise NotImplementedError("ProposedChange application is not supported")
+    state = CircuitState.model_validate(state)
     return build_pack_result(
         state,
         PACK,

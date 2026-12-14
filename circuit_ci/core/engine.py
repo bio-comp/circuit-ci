@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from .identity import state_identity
 from .schemas import AuditPacket, CircuitState, Finding, LinterResult, Severity, Status
 
 
@@ -48,7 +49,7 @@ def route_findings(findings: list[Finding], *, coverage_complete: bool = False) 
 def build_result(
     *,
     findings: list[Finding],
-    state_version: str,
+    state: CircuitState,
     pack: PackMeta,
     coverage_complete: bool = False,
 ) -> LinterResult:
@@ -59,7 +60,10 @@ def build_result(
             *missing("PACK_COVERAGE_INCOMPLETE", "Required rule coverage incomplete").findings,
         ]
     audit = AuditPacket(
-        state_version=state_version, pack_id=pack.pack_id, pack_version=pack.version
+        state_version=state_identity(state),
+        caller_version=state.version,
+        pack_id=pack.pack_id,
+        pack_version=pack.version,
     )
     return LinterResult(status=status, findings=findings, audit=audit)
 
@@ -88,7 +92,7 @@ def build_pack_result(
         )
     return build_result(
         findings=findings,
-        state_version=state.version,
+        state=state,
         pack=pack,
         coverage_complete=bool(checks) and all(check.complete for check in checks),
     )
