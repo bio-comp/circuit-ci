@@ -16,6 +16,7 @@ from pydantic import (
     Field,
     ValidationInfo,
     field_validator,
+    model_validator,
 )
 
 
@@ -119,6 +120,15 @@ def _require_closed_validation(
 
 
 Utf8Text = Annotated[str, AfterValidator(_utf8_text)]
+
+
+def _nonblank(value: str) -> str:
+    if not value.strip():
+        raise ValueError("expected nonblank text")
+    return value
+
+
+NonblankText = Annotated[Utf8Text, AfterValidator(_nonblank)]
 Quantity = Annotated[float, BeforeValidator(_finite_number)]
 Magnitude = Annotated[Quantity, Field(ge=0)]
 UtcTimestamp = Annotated[datetime, BeforeValidator(_utc_timestamp)]
@@ -289,6 +299,80 @@ class CircuitState(StrictStateModel):
     rule_evidence: RuleEvidence = Field(default_factory=RuleEvidence)
 
 
+class Terminal(StrictStateModel):
+    part_id: NonblankText
+    pin: Literal["1", "2"]
+
+
+class Connectivity(StrictStateModel):
+    source: NonblankText
+    vin_net: NonblankText
+    return_net: NonblankText
+    nets: dict[NonblankText, list[Terminal]]
+
+    @model_validator(mode="after")
+    def validate_nets(self) -> Self:
+        if self.vin_net == self.return_net:
+            raise ValueError("supply and return must be distinct nets")
+        if self.vin_net not in self.nets or self.return_net not in self.nets:
+            raise ValueError("supply and return must refer to declared nets")
+        seen: set[tuple[str, str]] = set()
+        for terminals in self.nets.values():
+            for terminal in terminals:
+                endpoint = (terminal.part_id, terminal.pin)
+                if endpoint in seen:
+                    raise ValueError("a terminal may be assigned only once")
+                seen.add(endpoint)
+        return self
+
+
+class CircuitStateV2(StrictStateModel):
+    """Opt-in PSU profile; missing terminal assignments are incomplete evidence."""
+
+    schema_version: Literal["v2"]
+    design_intent: Utf8Text
+    generated_at: UtcTimestamp = Field(default_factory=_utc_now)
+    version: Utf8Text
+    constraints: CircuitConstraints = Field(default_factory=CircuitConstraints)
+    components: dict[NonblankText, ComponentFact] = Field(default_factory=dict)
+    connectivity: Connectivity
+    missing_prerequisites: list[Utf8Text] = Field(default_factory=list)
+    rule_evidence: RuleEvidence = Field(default_factory=RuleEvidence)
+
+    @model_validator(mode="after")
+    def validate_profile(self) -> Self:
+        for key, part in self.components.items():
+            if key != part.part_id:
+                raise ValueError("component key must exactly match part_id")
+            if part.kind not in ("resistor", "capacitor"):
+                raise ValueError("v2 supports only resistor and capacitor facts")
+        for terminals in self.connectivity.nets.values():
+            for terminal in terminals:
+                if terminal.part_id not in self.components:
+                    raise ValueError("terminal must refer to a declared component")
+        if self.rule_evidence.opamps:
+            raise ValueError("v2 PSU profile does not support op-amp declarations")
+        return self
+
+
+State = CircuitState | CircuitStateV2
+
+
+def validate_state(data: object) -> State:
+    """Dispatch explicitly; omission is the v1 migration, never a v2 fallback."""
+    if isinstance(data, CircuitStateV2):
+        return CircuitStateV2.model_validate(data)
+    if isinstance(data, CircuitState):
+        return CircuitState.model_validate(data)
+    if isinstance(data, dict):
+        version = data.get("schema_version", "v1")
+        if type(version) is not str or version not in ("v1", "v2"):
+            raise ValueError("unsupported state schema_version")
+        if version == "v2":
+            return CircuitStateV2.model_validate(data)
+    return CircuitState.model_validate(data)
+
+
 class CircuitEdit(BaseModel):
     action: Literal["SET_VALUE", "SWAP_PART", "ADD_PART", "REWIRE"]
     target_part_id: str
@@ -317,7 +401,7 @@ class AuditPacket(BaseModel):
         revalidate_instances="always",
     )
 
-    state_version: str = Field(pattern=r"^sha256:v1:[0-9a-f]{64}$")
+    state_version: str = Field(pattern=r"^sha256:v[12]:[0-9a-f]{64}$")
     caller_version: Utf8Text
     pack_id: str
     pack_version: str
