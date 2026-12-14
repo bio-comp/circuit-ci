@@ -501,3 +501,187 @@ def test_negative_base60_is_valid_only_in_signed_domain(
     magnitude = fixture(tmp_path, PSU.replace("dc_voltage_v: 15", f"dc_voltage_v: {lexeme}"))
     result = subprocess.run([str(executable), str(magnitude)], capture_output=True, check=False)
     assert result.returncode != 0 and result.stdout == b""
+
+
+# The director's independently identified positive fixture. Its literal ID
+# is the oracle for omitted and explicit nullable-field equivalence.
+NULL_PSU = """components:
+  COUT:
+    kind: capacitor
+    max_voltage: 16
+    part_id: COUT
+    value: 470uF
+  R1:
+    kind: resistor
+    max_power_watts: 0.012
+    part_id: R1
+    value: 100
+  R2:
+    kind: resistor
+    max_power_watts: 0.25
+    part_id: R2
+    value: 1000
+constraints:
+  vin_v: 12
+design_intent: director independent ideal divider Ω
+rule_evidence:
+  divider:
+    source: director synthetic fixture
+    topology: ideal_unloaded_series_r1_r2_across_vin
+  output_cap:
+    dc_voltage_v: 15
+    source: director synthetic fixture
+version: director-label
+"""
+NULL_PSU_ID = "sha256:v1:d0fdb7e7b4f7617bf06245f71146f2fb9f06211c733b7752a5eb22c10f199ba5"
+
+
+@pytest.mark.parametrize("entrypoint", ["cci", "circuitci"])
+@pytest.mark.parametrize(
+    "document",
+    [
+        NULL_PSU.replace(
+            "max_power_watts: 0.012", "max_current: !!null -1\n    max_power_watts: 0.012"
+        ),
+        NULL_PSU.replace("vin_v: 12", "vin_v: 12\n  max_ripple_mv: !!null -1"),
+        NULL_PSU.replace("max_power_watts: 0.012", "max_power_watts: !!null 0.001"),
+        NULL_PSU.replace("vin_v: 12", "vin_v: 12\n  max_ripple_mv: !!null nonsense"),
+        NULL_PSU.replace(
+            "max_power_watts: 0.012", "max_current: &n !!null -1\n    max_power_watts: 0.012"
+        ).replace("vin_v: 12", "vin_v: 12\n  max_ripple_mv: *n"),
+        NULL_PSU.replace("vin_v: 12", "vin_v: 12\n  max_ripple_mv: !!null ' null '"),
+    ],
+)
+def test_malformed_null_never_publishes_report(
+    tmp_path: Path, entrypoint: str, document: str
+) -> None:
+    path = fixture(tmp_path, document)
+    output = tmp_path / "result.json"
+    executable = Path(sys.executable).with_name(entrypoint)
+    args = [str(executable), str(path), "--pack", "psu"]
+    for extra in ([], ["--out", str(output)]):
+        result = subprocess.run([*args, *extra], capture_output=True, check=False)
+        assert result.returncode == 2, (result.stdout, result.stderr)
+        assert result.stdout == b""
+        assert b"invalid YAML scalar" in result.stderr
+        assert b"Traceback" not in result.stderr
+        assert not output.exists()
+    output.write_bytes(b"previous report")
+    result = subprocess.run([*args, "--out", str(output)], capture_output=True, check=False)
+    assert result.returncode == 2, (result.stdout, result.stderr)
+    assert result.stdout == b""
+    assert b"invalid YAML scalar" in result.stderr
+    assert b"Traceback" not in result.stderr
+    assert output.read_bytes() == b"previous report"
+
+
+@pytest.mark.parametrize("entrypoint", ["cci", "circuitci"])
+@pytest.mark.parametrize(
+    "lexeme",
+    [
+        "~",
+        "null",
+        "Null",
+        "NULL",
+        "",
+        "!!null ~",
+        "!!null null",
+        "!!null Null",
+        "!!null NULL",
+        "!!null",
+        "!!null ''",
+        '!!null "null"',
+    ],
+)
+def test_valid_null_retains_optional_identity(tmp_path: Path, entrypoint: str, lexeme: str) -> None:
+    document = NULL_PSU.replace(
+        "max_power_watts: 0.012", f"max_current: {lexeme}\n    max_power_watts: 0.012"
+    )
+    document = document.replace("vin_v: 12", f"vin_v: 12\n  max_ripple_mv: {lexeme}")
+    executable = Path(sys.executable).with_name(entrypoint)
+    for state in (NULL_PSU, document):
+        result = subprocess.run(
+            [str(executable), str(fixture(tmp_path, state))], capture_output=True, check=False
+        )
+        assert result.returncode == 0, result.stderr
+        report = json.loads(result.stdout)
+        assert report["status"] == "AUTO_PASS"
+        assert report["audit"]["state_version"] == NULL_PSU_ID
+
+
+@pytest.mark.parametrize("entrypoint", ["cci", "circuitci"])
+def test_null_alias_and_json_equivalence(tmp_path: Path, entrypoint: str) -> None:
+    document = NULL_PSU.replace(
+        "max_power_watts: 0.012", "max_current: &n !!null null\n    max_power_watts: 0.012"
+    ).replace("vin_v: 12", "vin_v: 12\n  max_ripple_mv: *n")
+    reference = yaml.safe_load(NULL_PSU)
+    reference["components"]["R1"]["max_current"] = None
+    reference["constraints"]["max_ripple_mv"] = None
+    json_path = tmp_path / "reference.json"
+    json_path.write_text(json.dumps(reference), encoding="utf-8")
+    executable = Path(sys.executable).with_name(entrypoint)
+    for path in (fixture(tmp_path, document), json_path):
+        result = subprocess.run([str(executable), str(path)], capture_output=True, check=False)
+        assert result.returncode == 0, result.stderr
+        report = json.loads(result.stdout)
+        assert report["status"] == "AUTO_PASS"
+        assert report["audit"]["state_version"] == NULL_PSU_ID
+
+
+@pytest.mark.parametrize("entrypoint", ["cci", "circuitci"])
+def test_null_validation_preserves_schema_and_opaque_string_contract(
+    tmp_path: Path, entrypoint: str
+) -> None:
+    executable = Path(sys.executable).with_name(entrypoint)
+    reference = yaml.safe_load(NULL_PSU)
+    reference["components"]["R1"]["max_current"] = -1
+    json_path = tmp_path / "negative.json"
+    json_path.write_text(json.dumps(reference), encoding="utf-8")
+    yaml_path = fixture(
+        tmp_path,
+        NULL_PSU.replace("max_power_watts: 0.012", "max_current: -1\n    max_power_watts: 0.012"),
+    )
+    for path in (yaml_path, json_path):
+        result = subprocess.run([str(executable), str(path)], capture_output=True, check=False)
+        assert result.returncode == 1
+        assert result.stdout == b""
+        assert b"invalid YAML scalar" not in result.stderr
+    scoped_null = NULL_PSU.replace("max_power_watts: 0.012", "max_power_watts: !!null null")
+    result = subprocess.run(
+        [str(executable), str(fixture(tmp_path, scoped_null))], capture_output=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["status"] == "MISSING_DATA"
+    # An opaque string that happens to look like null must remain a string.
+    quoted = NULL_PSU.replace("value: 470uF", 'value: "null"')
+    tagged = NULL_PSU.replace("value: 470uF", "value: !!str null")
+    reports = []
+    for document in (quoted, tagged):
+        path = fixture(tmp_path, document)
+        assert cli_module._load_state(path).components["COUT"].value == "null"
+        result = subprocess.run([str(executable), str(path)], capture_output=True, check=False)
+        assert result.returncode == 0, result.stderr
+        reports.append(json.loads(result.stdout))
+    assert reports[0]["status"] == reports[1]["status"] == "AUTO_PASS"
+    assert reports[0]["audit"]["state_version"] == reports[1]["audit"]["state_version"]
+    assert reports[0]["audit"]["state_version"] != NULL_PSU_ID
+
+
+def test_null_adapter_does_not_modify_global_safe_loader() -> None:
+    assert yaml.safe_load("!!null -1") is None
+
+
+@pytest.mark.parametrize(("lexeme", "expected_exit"), [("!!null null", 0), ("!!null -1", 2)])
+def test_null_constructor_cli_boundary(tmp_path: Path, lexeme: str, expected_exit: int) -> None:
+    # Exercise the same ingress in process as well as in the installed
+    # executable controls, so the branch-inclusive gate measures this path.
+    document = NULL_PSU.replace("vin_v: 12", f"vin_v: 12\n  max_ripple_mv: {lexeme}")
+    result = runner.invoke(app, [str(fixture(tmp_path, document))])
+    assert result.exit_code == expected_exit, result.output
+    if expected_exit == 2:
+        assert result.stdout == ""
+        assert "invalid YAML scalar" in result.stderr
+    else:
+        report = json.loads(result.stdout)
+        assert report["status"] == "AUTO_PASS"
+        assert report["audit"]["state_version"] == NULL_PSU_ID

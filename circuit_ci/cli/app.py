@@ -127,6 +127,14 @@ def _construct_bool(loader: yaml.SafeLoader, node: ScalarNode) -> bool:
     return loader.construct_yaml_bool(node)
 
 
+def _construct_null(loader: yaml.SafeLoader, node: ScalarNode) -> None:
+    # PyYAML's null constructor discards the scalar text. Check the YAML 1.1
+    # null vocabulary before returning None so malformed evidence is not lost.
+    value: str = loader.construct_scalar(node)
+    if value not in {"~", "null", "Null", "NULL", ""}:
+        raise _invalid_scalar(node)
+
+
 def _construct_timestamp(loader: yaml.SafeLoader, node: ScalarNode) -> date:
     # The upstream constructor dereferences the match without a None check.
     value: str = node.value
@@ -142,6 +150,7 @@ def _construct_timestamp(loader: yaml.SafeLoader, node: ScalarNode) -> date:
 _StateLoader.add_constructor("tag:yaml.org,2002:int", _construct_number)
 _StateLoader.add_constructor("tag:yaml.org,2002:float", _construct_number)
 _StateLoader.add_constructor("tag:yaml.org,2002:bool", _construct_bool)
+_StateLoader.add_constructor("tag:yaml.org,2002:null", _construct_null)
 _StateLoader.add_constructor("tag:yaml.org,2002:timestamp", _construct_timestamp)
 
 

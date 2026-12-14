@@ -36,6 +36,12 @@ Ambiguous mappings, YAML syntax errors, invalid UTF-8, and malformed
 scalar values that fail lexical validation or safe construction are input
 errors (exit 2, diagnostic on stderr, no verdict JSON).
 
+Scalars resolved or explicitly tagged as YAML null must contain exactly
+`~`, `null`, `Null`, `NULL`, or empty scalar content. Malformed explicit
+nulls (for example `!!null -1`) fail lexical validation before construction;
+valid nulls remain subject to the schema's nullable-field contract. Ordinary
+quoted strings are not reinterpreted as null.
+
 Numeric scalars resolved or explicitly tagged as YAML integers or floats
 must satisfy the following syntax before conversion. The existing YAML 1.1
 resolver is unchanged; explicit numeric tags additionally support the
