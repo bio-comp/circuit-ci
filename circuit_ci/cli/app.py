@@ -10,12 +10,28 @@ from typing import Optional
 
 import typer
 import yaml
+from pydantic import ValidationError
 from yaml.constructor import ConstructorError
 from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
 
-from ..core.schemas import CircuitState, StateJsonInputError
+from ..core.changes import ChangePlanError
+from ..core.schemas import (
+    ChangePlanV1,
+    ChangeReport,
+    CircuitStateV2,
+    LinterResult,
+    State,
+    StateJsonInputError,
+    UnsupportedStateVersion,
+    load_json_data,
+    validate_state,
+)
+from ..core.schemas import (
+    CircuitState as CircuitState,
+)
 from ..packs.opamp.pack import lint as lint_opamp
 from ..packs.psu.pack import lint as lint_psu
+from ..packs.psu.pack import verify_change
 
 app = typer.Typer(add_completion=False, help="Circuit-CI (cci): CI/CD for circuits")
 
@@ -154,17 +170,17 @@ _StateLoader.add_constructor("tag:yaml.org,2002:null", _construct_null)
 _StateLoader.add_constructor("tag:yaml.org,2002:timestamp", _construct_timestamp)
 
 
-def _load_state(path: Path) -> CircuitState:
+def _load_input(path: Path, param_hint: str) -> object:
     try:
         source = path.read_text(encoding="utf-8")
     except UnicodeDecodeError as error:
-        raise typer.BadParameter("input must be valid UTF-8", param_hint="state") from error
+        raise typer.BadParameter("input must be valid UTF-8", param_hint=param_hint) from error
 
     if path.suffix.lower() == ".json":
         try:
-            return CircuitState.model_validate_json(source)
+            return load_json_data(source)
         except StateJsonInputError as error:
-            raise typer.BadParameter(str(error), param_hint="state") from error
+            raise typer.BadParameter(str(error), param_hint=param_hint) from error
 
     try:
         loader = _StateLoader(source)
@@ -177,8 +193,16 @@ def _load_state(path: Path) -> CircuitState:
         finally:
             loader.dispose()
     except yaml.YAMLError as error:
-        raise typer.BadParameter(str(error), param_hint="state") from error
-    return CircuitState.model_validate(data)
+        raise typer.BadParameter(str(error), param_hint=param_hint) from error
+    return data
+
+
+def _load_state(path: Path) -> State:
+    return validate_state(_load_input(path, "state"))
+
+
+def _load_plan(path: Path) -> ChangePlanV1:
+    return ChangePlanV1.model_validate(_load_input(path, "plan"))
 
 
 @app.command()
@@ -186,24 +210,44 @@ def lint(
     state: Path = typer.Argument(..., exists=True, readable=True, help="CircuitState YAML or JSON"),
     pack: str = typer.Option("psu", help="Pack: psu | opamp"),
     out: Optional[Path] = typer.Option(None, help="Write JSON result to file"),
+    plan: Optional[Path] = typer.Option(
+        None,
+        exists=True,
+        readable=True,
+        help="Verify an ordered v1 change plan against v2 PSU state",
+    ),
 ) -> None:
     """Run deterministic lint checks."""
     st = _load_state(state)
-    if pack == "psu":
-        res = lint_psu(st)
-    elif pack == "opamp":
-        res = lint_opamp(st)
-    else:
+    res: LinterResult | ChangeReport
+    if pack not in ("psu", "opamp"):
         raise typer.BadParameter("pack must be one of: psu, opamp")
+    if plan is not None:
+        if pack != "psu" or not isinstance(st, CircuitStateV2):
+            raise typer.BadParameter("plans require v2 state and the PSU pack", param_hint="plan")
+        res = verify_change(st, _load_plan(plan))
+    elif pack == "psu":
+        res = lint_psu(st)
+    elif isinstance(st, CircuitStateV2):
+        raise typer.BadParameter("v2 state is supported only by the PSU pack", param_hint="state")
+    else:
+        res = lint_opamp(st)
 
     payload = json.loads(res.model_dump_json())
     text = json.dumps(payload, indent=2, sort_keys=True)
     if out:
-        out.write_text(text)
+        out.write_text(text, encoding="utf-8")
         typer.echo(f"wrote {out}")
     else:
         typer.echo(text)
 
 
 def main() -> None:
-    app()
+    try:
+        app()
+    except ValidationError:
+        typer.echo("Invalid state or plan: schema validation failed", err=True)
+        raise SystemExit(1) from None
+    except (UnsupportedStateVersion, ChangePlanError) as error:
+        typer.echo(f"Invalid state or plan: {error}", err=True)
+        raise SystemExit(1) from None

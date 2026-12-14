@@ -15,6 +15,10 @@ from .schemas import (
 )
 
 
+class ChangePlanError(ValueError):
+    """A validated plan cannot be applied to its requested base."""
+
+
 def _matches(terminal: Terminal, edit: RewireEdit) -> bool:
     return terminal.part_id == edit.target_part_id and terminal.pin == edit.pin
 
@@ -24,13 +28,13 @@ def _check_targets(base: CircuitStateV2, plan: ChangePlanV1) -> None:
     for edit in plan.edits:
         part = base.components.get(edit.target_part_id)
         if part is None or part.part_id != edit.target_part_id or part.kind != "resistor":
-            raise ValueError("edit target must be a matching R1 or R2 resistor")
+            raise ChangePlanError("edit target must be a matching R1 or R2 resistor")
         if isinstance(edit, RewireEdit):
             nets = base.connectivity.nets
             if edit.from_net not in nets or edit.to_net not in nets:
-                raise ValueError("rewire requires declared old and new nets")
+                raise ChangePlanError("rewire requires declared old and new nets")
             if not any(_matches(terminal, edit) for terminal in nets[edit.from_net]):
-                raise ValueError("rewire requires the terminal's actual assigned old net")
+                raise ChangePlanError("rewire requires the terminal's actual assigned old net")
 
 
 def apply_plan(
@@ -41,7 +45,7 @@ def apply_plan(
     base = CircuitStateV2.model_validate(state)
     request = ChangePlanV1.model_validate(plan)
     if state_identity(base) != request.base_state_version:
-        raise ValueError("change plan does not match the full base state identity")
+        raise ChangePlanError("change plan does not match the full base state identity")
     _check_targets(base, request)
 
     after = CircuitStateV2.model_validate(base)

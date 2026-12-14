@@ -113,6 +113,24 @@ def _reject_json_constant(value: str) -> object:
     raise ValueError(f"non-finite JSON constant: {value}")
 
 
+def load_json_data(json_data: str | bytes | bytearray) -> object:
+    """Decode JSON without silently losing duplicate keys or numeric evidence."""
+    try:
+        raw = json_data if isinstance(json_data, str) else json_data.decode("utf-8")
+        return json.loads(
+            raw,
+            object_pairs_hook=_unique_json_mapping,
+            parse_float=_finite_number,
+            parse_constant=_reject_json_constant,
+        )
+    except ValueError as error:
+        raise StateJsonInputError(str(error)) from error
+
+
+class UnsupportedStateVersion(ValueError):
+    """The requested state schema is not supported."""
+
+
 def _require_closed_validation(
     strict: bool | None,
     extra: Literal["allow", "ignore", "forbid"] | None,
@@ -187,18 +205,7 @@ class StrictStateModel(BaseModel):
         by_name: bool | None = None,
     ) -> Self:
         _require_closed_validation(strict, extra)
-        # Native Pydantic JSON decoding accepts duplicate keys last-wins.
-        # Preserve the closed ingress contract before model validation.
-        try:
-            raw = json_data if isinstance(json_data, str) else json_data.decode("utf-8")
-            data: object = json.loads(
-                raw,
-                object_pairs_hook=_unique_json_mapping,
-                parse_float=_finite_number,
-                parse_constant=_reject_json_constant,
-            )
-        except ValueError as error:
-            raise StateJsonInputError(str(error)) from error
+        data = load_json_data(json_data)
         return cls.model_validate(data, context=context, by_alias=by_alias, by_name=by_name)
 
     @classmethod
@@ -370,7 +377,7 @@ def validate_state(data: object) -> State:
     if isinstance(data, dict):
         version = data.get("schema_version", "v1")
         if type(version) is not str or version not in ("v1", "v2"):
-            raise ValueError("unsupported state schema_version")
+            raise UnsupportedStateVersion("unsupported state schema_version")
         if version == "v2":
             return CircuitStateV2.model_validate(data)
     return CircuitState.model_validate(data)

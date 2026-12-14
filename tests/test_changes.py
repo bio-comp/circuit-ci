@@ -83,20 +83,43 @@ def assert_entry(entry, expected_proj, expected_status, expected_r1_power=None):
     if expected_status == "AUTO_PASS":
         assert result["findings"] == []
     elif expected_status == "HARD_FAIL":
-        assert len(result["findings"]) == 1
-        finding = result["findings"][0]
-        assert finding["rule_id"] == "PSU_RATING_RESISTOR_WATTAGE"
-        assert finding["severity"] == "HARD"
-        assert finding["message"].startswith("R1:")
-        assert "components.R1.max_power_watts" in finding["facts_used"]
-        assert "connectivity.nets" in finding["facts_used"]
-        assert float(finding["message"].split(" power ")[1].split(" W")[0]) == pytest.approx(
-            float(expected_r1_power), rel=1e-8
-        )
+        assert expected_r1_power is not None
+        expected_text = format(float(expected_r1_power), ".9g")
+        assert result["findings"] == [
+            {
+                "rule_id": "PSU_RATING_RESISTOR_WATTAGE",
+                "severity": "HARD",
+                "message": f"R1: calculated nominal ideal DC power {expected_text} W > supplied rating 0.012 W",
+                "facts_used": [
+                    "rule_evidence.divider.topology",
+                    "rule_evidence.divider.source",
+                    "constraints.vin_v",
+                    "components.R1.value",
+                    "components.R2.value",
+                    "components.R1.max_power_watts",
+                    "connectivity.nets",
+                    "connectivity.vin_net",
+                    "connectivity.return_net",
+                    "connectivity.source",
+                ],
+            }
+        ]
     else:
         assert expected_status == "MISSING_DATA"
-        assert {f["rule_id"] for f in result["findings"]} == {"PSU_DIVIDER_TOPOLOGY_UNKNOWN"}
-        assert all(f["severity"] == "MISSING_DATA" for f in result["findings"])
+        assert result["findings"] == [
+            {
+                "rule_id": "PSU_DIVIDER_TOPOLOGY_UNKNOWN",
+                "severity": "MISSING_DATA",
+                "message": "Require explicit ideal unloaded R1/R2 series topology across vin_v",
+                "facts_used": [
+                    "rule_evidence.divider",
+                    "connectivity.nets",
+                    "connectivity.vin_net",
+                    "connectivity.return_net",
+                    "connectivity.source",
+                ],
+            }
+        ]
 
 
 def assert_value_report(payload, r1, r2, status, edits, normalized_plan):
@@ -219,6 +242,10 @@ def test_noop_keeps_all_provenance():
     )
     assert [edit.outcome for edit in report.edits] == ["NO_OP", "NO_OP"]
     assert report.plan.edits[0].new_value == 100.0
+    assert report.report_version == "v1"
+    payload = json.loads(report.model_dump_json())
+    assert_entry(payload["before"], projection(100, 1000), "AUTO_PASS")
+    assert_entry(payload["after"], projection(100, 1000), "AUTO_PASS")
 
 
 @pytest.mark.parametrize(
@@ -289,17 +316,25 @@ def test_target_must_be_matching_resistor_and_pin_assigned():
     raw = fixture()
     raw["components"]["R1"]["kind"] = "capacitor"
     wrong_kind = schemas.CircuitStateV2.model_validate(raw)
-    from circuit_ci.core.identity import state_identity
-
-    with pytest.raises(ValueError):
-        pack.verify_change(
-            wrong_kind, plan(value_edit("R1", 1000), base=state_identity(wrong_kind))
-        )
+    expected = projection(100, 1000)
+    expected["components"]["R1"]["kind"] = "capacitor"
+    with pytest.raises(ValueError, match="matching R1 or R2 resistor"):
+        pack.verify_change(wrong_kind, plan(value_edit("R1", 1000), base=digest(expected)))
     raw = fixture()
     raw["connectivity"]["nets"]["N2"].pop()
     unassigned = schemas.CircuitStateV2.model_validate(raw)
-    with pytest.raises(ValueError):
-        pack.verify_change(unassigned, plan(rewire(), base=state_identity(unassigned)))
+    expected = projection(100, 1000)
+    expected["connectivity"]["nets"]["N2"].pop()
+    with pytest.raises(ValueError, match="actual assigned old net"):
+        pack.verify_change(unassigned, plan(rewire(), base=digest(expected)))
+
+    expected = projection(100, 1000)
+    expected["components"].pop("R1")
+    for net in expected["connectivity"]["nets"].values():
+        net[:] = [terminal for terminal in net if terminal["part_id"] != "R1"]
+    absent = schemas.CircuitStateV2.model_validate(dict(expected, version="same"))
+    with pytest.raises(ValueError, match="matching R1 or R2 resistor"):
+        pack.verify_change(absent, plan(value_edit("R1", 1000), base=digest(expected)))
 
 
 def test_change_boundaries_revalidate_unchecked_and_mutated_plan():
@@ -333,6 +368,8 @@ def test_report_defensively_captures_all_nested_state():
     report.before.state.connectivity.nets.clear()
     report.after.result.findings.clear()
     report.after.result.audit.caller_version = "forged"
+    report.plan.edits[0].new_value = 77
+    report.edits[0].new_value = 77
     report.plan.edits.clear()
     report.edits.clear()
     assert report.model_dump_json() == stable
@@ -344,7 +381,17 @@ def test_report_defensively_captures_all_nested_state():
 @pytest.mark.parametrize("r1,r2,status", [(1000, 1000, "HARD_FAIL"), (200, 2000, "AUTO_PASS")])
 @pytest.mark.parametrize(
     "attack",
-    ["swap", "reuse_verdict", "wrong_pack", "same_label_state", "wrong_label", "wrong_edit"],
+    [
+        "swap",
+        "reuse_verdict",
+        "wrong_pack",
+        "same_label_state",
+        "wrong_label",
+        "wrong_edit",
+        "wrong_finding",
+        "wrong_pack_version",
+        "wrong_plan",
+    ],
 )
 def test_independent_verifier_rejects_report_substitutions(r1, r2, status, attack):
     request_data = plan_data(value_edit("R1", r1), value_edit("R2", r2))
@@ -368,6 +415,24 @@ def test_independent_verifier_rejects_report_substitutions(r1, r2, status, attac
         forged["after"]["result"]["audit"]["caller_version"] = "other"
     elif attack == "wrong_edit":
         forged["edits"][0]["new_value"] = 99
+    elif attack == "wrong_finding":
+        # Retain the correct audit/digest: content binding alone cannot establish the verdict.
+        forged["after"]["result"]["findings"] = (
+            []
+            if status == "HARD_FAIL"
+            else [
+                {
+                    "rule_id": "PSU_RATING_RESISTOR_WATTAGE",
+                    "severity": "HARD",
+                    "message": "invented",
+                    "facts_used": [],
+                }
+            ]
+        )
+    elif attack == "wrong_pack_version":
+        forged["after"]["result"]["audit"]["pack_version"] = "0.0.2"
+    elif attack == "wrong_plan":
+        forged["plan"]["source"] = "substituted"
     with pytest.raises(AssertionError):
         assert_value_report(forged, r1, r2, status, expected_edits, request_data)
 
