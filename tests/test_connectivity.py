@@ -397,3 +397,66 @@ def test_all_boundaries_revalidate_nested_connectivity(corruption):
     ):
         with pytest.raises(ValueError):
             boundary(state)
+
+
+@pytest.mark.parametrize("vin", ["omitted", None, 0, -1, 12])
+@pytest.mark.parametrize("rating", [10, 12, 16])
+def test_r1_fixed_rail_cap_evidence_without_supply(vin, rating):
+    from circuit_ci.packs.psu.pack import check_cap_voltage_rating, lint
+
+    raw = fixture()
+    raw["components"]["COUT"]["max_voltage"] = rating
+    if vin == "omitted":
+        del raw["constraints"]["vin_v"]
+    else:
+        raw["constraints"]["vin_v"] = vin
+    state = schemas.CircuitStateV2.model_validate(raw)
+    rule = check_cap_voltage_rating(state)
+    result = lint(state)
+    over = rating == 10 and vin in ("omitted", None, 12)
+    expected = []
+    if vin != 12:
+        expected.append(("PSU_CAP_RAIL_EVIDENCE_UNKNOWN", "MISSING_DATA"))
+    if over:
+        expected.append(("PSU_RATING_CAP_VOLTAGE", "HARD"))
+    assert [(f.rule_id, f.severity) for f in rule.findings] == expected
+    assert rule.complete == (vin == 12)
+    assert result.status == ("HARD_FAIL" if over else "AUTO_PASS" if vin == 12 else "MISSING_DATA")
+    if vin != 12:
+        assert result.findings[0].rule_id == "PSU_MISSING_VIN"
+        assert not any(f.rule_id == "PSU_RATING_RESISTOR_WATTAGE" for f in result.findings)
+    if over:
+        assert rule.findings[-1].facts_used == [
+            "rule_evidence.output_cap.dc_voltage_v",
+            "rule_evidence.output_cap.source",
+            "components.COUT.max_voltage",
+            "connectivity.nets",
+            "connectivity.vin_net",
+            "connectivity.return_net",
+            "connectivity.source",
+            "constraints.vin_v",
+        ]
+        assert (
+            rule.findings[-1].message
+            == "COUT supplied steady DC voltage 12 V > supplied rating 10 V"
+        )
+
+
+@pytest.mark.parametrize("defect", ["no_direct", "wrong_rail", "unassigned", "contradiction"])
+def test_r1_no_unsupported_cap_hard_finding(defect):
+    from circuit_ci.packs.psu.pack import lint
+
+    raw = fixture()
+    del raw["constraints"]["vin_v"]
+    raw["components"]["COUT"]["max_voltage"] = 10
+    if defect == "no_direct":
+        del raw["rule_evidence"]["output_cap"]
+    elif defect == "wrong_rail":
+        raw["connectivity"]["nets"]["N2"].append(raw["connectivity"]["nets"]["N1"].pop(1))
+    elif defect == "unassigned":
+        raw["connectivity"]["nets"]["N1"].pop(1)
+    else:
+        raw["constraints"]["vin_v"] = 15
+    result = lint(schemas.CircuitStateV2.model_validate(raw))
+    assert result.status != "AUTO_PASS"
+    assert not any(f.rule_id == "PSU_RATING_CAP_VOLTAGE" for f in result.findings)

@@ -252,3 +252,83 @@ def test_directory_is_controlled_input_failure(target, tmp_path):
     out.write_bytes(SENTINEL)
     assert_invalid(invoke("cci", state, request, out), 2)
     assert out.read_bytes() == SENTINEL
+
+
+@pytest.mark.parametrize("alias", ["cci", "circuitci"])
+@pytest.mark.parametrize("target", ["state", "plan"])
+@pytest.mark.parametrize("escape", [r'"\U00110000"', r'"\UFFFFFFFF"'])
+def test_r1_out_of_range_yaml_escape(alias, target, escape, tmp_path):
+    state, request = inputs(tmp_path, "yaml")
+    path, old = (
+        (state, "version: same")
+        if target == "state"
+        else (request, "source: synthetic value change")
+    )
+    raw = path.read_text(encoding="utf-8")
+    assert old in raw
+    path.write_text(raw.replace(old, old.split(":")[0] + ": " + escape, 1), encoding="utf-8")
+    out = tmp_path / "report.json"
+    assert_invalid(invoke(alias, state, request), 2)
+    assert_invalid(invoke(alias, state, request, out), 2)
+    assert not out.exists()
+    out.write_bytes(SENTINEL)
+    assert_invalid(invoke(alias, state, request, out), 2)
+    assert out.read_bytes() == SENTINEL
+
+
+@pytest.mark.parametrize("alias", ["cci", "circuitci"])
+@pytest.mark.parametrize("target", ["state", "plan"])
+@pytest.mark.parametrize(
+    "escape,want",
+    [
+        (r'"\U00000041"', "A"),
+        (r'"\U0010FFFF"', chr(0x10FFFF)),
+        (r'"\\U00110000"', r"\U00110000"),
+        (r"'\U00110000'", r"\U00110000"),
+    ],
+)
+def test_r1_valid_yaml_escape_and_quoted_literal(alias, target, escape, want, tmp_path):
+    state, request = inputs(tmp_path, "yaml")
+    path, old = (
+        (state, "version: same")
+        if target == "state"
+        else (request, "source: synthetic value change")
+    )
+    raw = path.read_text(encoding="utf-8")
+    assert old in raw
+    path.write_text(raw.replace(old, old.split(":")[0] + ": " + escape, 1), encoding="utf-8")
+    result = invoke(alias, state, request)
+    assert result.returncode == 0, result.stderr
+    assert not result.stderr
+    report = json.loads(result.stdout)
+    if target == "state":
+        assert report["before"]["result"]["audit"]["caller_version"] == want
+        assert report["after"]["result"]["audit"]["caller_version"] == want
+    else:
+        assert report["plan"]["source"] == want
+    assert report["after"]["result"]["status"] == "HARD_FAIL"
+
+
+@pytest.mark.parametrize("alias", ["cci", "circuitci"])
+@pytest.mark.parametrize("omit", [True, False])
+def test_r1_missing_vin_cap_hard_in_both_report_paths(alias, omit, tmp_path):
+    from test_changes import R1_MISSING_VIN_ID, assert_r1_cap_report
+
+    state, request = inputs(tmp_path, "yaml")
+    raw = fixture()
+    raw["components"]["COUT"]["max_voltage"] = 10
+    raw["constraints"]["vin_v"] = None
+    if omit:
+        del raw["constraints"]["vin_v"]
+    write_input(state, raw)
+    write_input(
+        request, plan_data(rewire(), base=R1_MISSING_VIN_ID, source="director topology change")
+    )
+    ordinary = invoke(alias, state)
+    assert ordinary.returncode == 0 and not ordinary.stderr
+    assert_r1_cap_report(json.loads(ordinary.stdout), False)
+    pair = invoke(alias, state, request)
+    assert pair.returncode == 0 and not pair.stderr
+    report = json.loads(pair.stdout)
+    assert_r1_cap_report(report["before"]["result"], False)
+    assert_r1_cap_report(report["after"]["result"], True)

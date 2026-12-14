@@ -12,7 +12,9 @@ import typer
 import yaml
 from pydantic import ValidationError
 from yaml.constructor import ConstructorError
+from yaml.error import Mark
 from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
+from yaml.scanner import Scanner, ScannerError
 
 from ..core.changes import ChangePlanError
 from ..core.schemas import (
@@ -73,6 +75,37 @@ def _check_yaml_nodes(root: Node) -> None:
 
 class _StateLoader(yaml.SafeLoader):
     """Local safe-loader constructor registry for CircuitState ingress."""
+
+    def scan_flow_scalar_non_spaces(self, double: bool, start_mark: Mark) -> list[str]:
+        # PyYAML 6.0.4 calls chr(code) on a hex escape without a range check.
+        # Translate only the observed scanner-origin failures; exceptions from
+        # other scanner operations or callers must still propagate.
+        try:
+            chunks: list[str] = super().scan_flow_scalar_non_spaces(double, start_mark)
+        except (ValueError, OverflowError) as error:
+            trace = error.__traceback__
+            origin = trace.tb_next if trace is not None else None
+            expected = (
+                type(error) is ValueError and error.args == ("chr() arg not in range(0x110000)",)
+            ) or (
+                type(error) is OverflowError
+                and error.args == ("Python int too large to convert to C int",)
+            )
+            if (
+                not double
+                or not expected
+                or origin is None
+                or origin.tb_next is not None
+                or origin.tb_frame.f_code is not Scanner.scan_flow_scalar_non_spaces.__code__
+            ):
+                raise
+            raise ScannerError(
+                "while scanning a double-quoted scalar",
+                start_mark,
+                "Unicode escape is outside the supported code point range",
+                self.get_mark(),
+            ) from error
+        return chunks
 
 
 def _invalid_scalar(node: ScalarNode) -> ConstructorError:

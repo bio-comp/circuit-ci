@@ -404,7 +404,7 @@ def _plan_action(value: object) -> str | None:
     if isinstance(value, dict):
         action = value.get("action")
     elif isinstance(value, (SetValueEdit, RewireEdit)):
-        action = value.action
+        action = getattr(value, "action", None)
     else:
         return None
     return action if type(action) is str else None

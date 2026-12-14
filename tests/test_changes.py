@@ -446,3 +446,99 @@ def test_atomic_nominal_values_and_rational_outcome(r1, r2):
         144 * r2, (r1 + r2) ** 2
     ) > Fraction(1, 4)
     assert report.after.result.status.value == ("HARD_FAIL" if hard else "AUTO_PASS")
+
+
+R1_MISSING_VIN_ID = "sha256:v2:6bd29ba311995c3744696b747fd5b172d0ac0116eb29abf7452f62e5efe6a099"
+R1_REWIRED_ID = "sha256:v2:9332f6af226a88a8f33471e037fb60171a1dd2b7544468e2aba370137dbe9705"
+
+
+def assert_r1_cap_report(result, after):
+    assert result["status"] == "HARD_FAIL"
+    assert result["audit"]["state_version"] == (R1_REWIRED_ID if after else R1_MISSING_VIN_ID)
+    assert result["audit"]["caller_version"] == "same"
+    assert result["audit"]["pack_id"] == "electronics_psu"
+    assert result["audit"]["pack_version"] == "0.0.3"
+    assert [(f["rule_id"], f["severity"]) for f in result["findings"]] == [
+        ("PSU_DIVIDER_TOPOLOGY_UNKNOWN" if after else "PSU_MISSING_VIN", "MISSING_DATA"),
+        ("PSU_CAP_RAIL_EVIDENCE_UNKNOWN", "MISSING_DATA"),
+        ("PSU_RATING_CAP_VOLTAGE", "HARD"),
+    ]
+    assert result["findings"][-1]["facts_used"] == [
+        "rule_evidence.output_cap.dc_voltage_v",
+        "rule_evidence.output_cap.source",
+        "components.COUT.max_voltage",
+        "connectivity.nets",
+        "connectivity.vin_net",
+        "connectivity.return_net",
+        "connectivity.source",
+        "constraints.vin_v",
+    ]
+
+
+@pytest.mark.parametrize("omit", [True, False])
+def test_r1_rewire_keeps_direct_cap_hard_with_missing_vin(omit):
+    raw = fixture()
+    raw["components"]["COUT"]["max_voltage"] = 10
+    raw["constraints"]["vin_v"] = None
+    if omit:
+        del raw["constraints"]["vin_v"]
+    original = schemas.CircuitStateV2.model_validate(raw)
+    request = plan(rewire(), base=R1_MISSING_VIN_ID, source="director topology change")
+    report = json.loads(pack.verify_change(original, request).model_dump_json())
+    assert_r1_cap_report(report["before"]["result"], False)
+    assert_r1_cap_report(report["after"]["result"], True)
+    assert report["before"]["state"]["constraints"]["vin_v"] is None
+    assert report["after"]["state"]["constraints"]["vin_v"] is None
+    assert report["after"]["state"]["rule_evidence"]["divider"] is None
+    assert (
+        report["after"]["state"]["rule_evidence"]["output_cap"]
+        == raw["rule_evidence"]["output_cap"]
+    )
+    assert report["after"]["state"]["connectivity"]["source"] == "director topology change"
+
+
+@pytest.mark.parametrize("variant", ["set_value", "rewire"])
+@pytest.mark.parametrize("mode", ["raw", "unchecked", "removed"])
+def test_r1_missing_action_reports_indexed_validation_without_evaluation(
+    variant, mode, monkeypatch
+):
+    from pydantic import ValidationError
+
+    if variant == "set_value":
+        cls, data, action = (
+            schemas.SetValueEdit,
+            {"target_part_id": "R2", "new_value": 200},
+            "SET_VALUE",
+        )
+    else:
+        cls, data, action = (
+            schemas.RewireEdit,
+            {"target_part_id": "R2", "pin": "1", "from_net": "N2", "to_net": "N1"},
+            "REWIRE",
+        )
+    original = state()
+    stable = original.model_dump_json()
+    request = plan(value_edit("R1", 1000))
+    bad = data if mode == "raw" else cls.model_construct(**data)
+    if mode == "removed":
+        bad = cls(action=action, **data)
+        del bad.action
+    request.edits.append(bad)
+    good_before = request.edits[0].model_dump_json()
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Invalid plan must not evaluate any snapshot")
+
+    monkeypatch.setattr(pack, "lint", forbidden)
+    for validate in (
+        lambda: schemas.ChangePlanV1.model_validate(request),
+        lambda: pack.verify_change(original, request),
+    ):
+        with pytest.raises(ValidationError) as error:
+            validate()
+        assert [(e["loc"], e["type"]) for e in error.value.errors()] == [
+            (("edits", 1), "union_tag_not_found")
+        ]
+        assert original.model_dump_json() == stable
+        assert request.edits[0].model_dump_json() == good_before
+        assert request.edits[-1] is bad

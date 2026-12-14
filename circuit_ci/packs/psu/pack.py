@@ -178,6 +178,7 @@ def check_cap_voltage_rating(state: State) -> RuleCheck:
         "rule_evidence.output_cap.source",
         "components.COUT.max_voltage",
     ]
+    rail_check = RuleCheck(True)
     if isinstance(state, CircuitStateV2):
         graph = state.connectivity
         facts.extend(
@@ -190,16 +191,18 @@ def check_cap_voltage_rating(state: State) -> RuleCheck:
             ]
         )
         vin = _positive(state.constraints.vin_v)
-        if (
-            _part_nets(state, "COUT") != {graph.vin_net, graph.return_net}
-            or vin is None
-            or evidence.dc_voltage_v != vin
-        ):
-            return missing(
+        on_fixed_rails = _part_nets(state, "COUT") == {graph.vin_net, graph.return_net}
+        if not on_fixed_rails or vin is None or evidence.dc_voltage_v != vin:
+            rail_check = missing(
                 "PSU_CAP_RAIL_EVIDENCE_UNKNOWN",
                 "Require COUT on fixed supply/return with consistent sourced DC magnitude",
                 *facts,
             )
+            # A missing supply specification blocks approval but does not
+            # contradict direct voltage evidence on confirmed fixed rails.
+            # Explicitly inconsistent supply or uncertain wiring is different.
+            if not on_fixed_rails or state.constraints.vin_v is not None or rating is None:
+                return rail_check
     if rating is None:
         return missing(
             "PSU_CAP_VRATING_UNKNOWN",
@@ -208,8 +211,9 @@ def check_cap_voltage_rating(state: State) -> RuleCheck:
         )
     if evidence.dc_voltage_v > rating:
         return RuleCheck(
-            True,
+            rail_check.complete,
             (
+                *rail_check.findings,
                 Finding(
                     rule_id="PSU_RATING_CAP_VOLTAGE",
                     severity=Severity.HARD,
@@ -221,7 +225,7 @@ def check_cap_voltage_rating(state: State) -> RuleCheck:
                 ),
             ),
         )
-    return RuleCheck(True)
+    return rail_check
 
 
 def lint(state: State, plan: ProposedChange | None = None) -> LinterResult:

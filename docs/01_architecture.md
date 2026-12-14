@@ -134,7 +134,15 @@ is immaterial. Missing or incompatible topology yields
 COUT must span the fixed supply and return, and its separately sourced
 steady DC magnitude must equal the positive `vin_v`; contradictory
 or missing rail evidence blocks approval. Independent applicable COUT
-overvoltage remains HARD even when the divider cannot be evaluated.
+overvoltage remains HARD even when the divider cannot be evaluated. If
+COUT spans the confirmed fixed rails, an absent or null `vin_v` does not
+contradict its separately sourced terminal voltage: retain both
+`PSU_CAP_RAIL_EVIDENCE_UNKNOWN` and `PSU_RATING_CAP_VOLTAGE` when that
+direct magnitude exceeds a positive supplied rating. Coverage remains
+incomplete and HARD takes precedence. Do not infer `vin_v` or evaluate
+the divider from COUT evidence. Uncertain wiring, missing direct voltage,
+or an explicitly invalid or inconsistent supply cannot establish that
+overvoltage finding in this profile.
 The graph is caller-supplied evidence, not an imported/verified schematic
 or a solver for arbitrary networks.
 
@@ -153,7 +161,9 @@ edit versions are independent. Only these variants exist:
 
 Every target must be a matching resistor. Repeated writes to one value
 or terminal, stale digests, unsupported actions, unknown fields or
-unassigned old pins reject the entire plan. The transformation validates
+unassigned old pins reject the entire plan. A missing action discriminator,
+including on a mutated or unchecked typed edit, is an indexed Pydantic
+validation error, not an executable default. The transformation validates
 the plan and isolated base, checks all targets against that base,
 applies the ordered edits to a private snapshot and fully revalidates
 the result before either state is evaluated. No intermediate verdict

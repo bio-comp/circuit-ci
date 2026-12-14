@@ -54,6 +54,11 @@ A quoted literal string key `"<<"` is not a merge instruction.
 Ambiguous mappings, YAML syntax errors, invalid UTF-8, and malformed
 scalar values that fail lexical validation or safe construction are input
 errors (exit 2, diagnostic on stderr, no verdict JSON).
+Double-quoted Unicode escapes above U+10FFFF (for example `"\U00110000"`
+or `"\UFFFFFFFF"`) are lexical errors in both state and plan. Valid escapes,
+escaped backslashes and single-quoted literal text retain their meaning.
+The local loader adapts the specific locked PyYAML scanner errors without
+changing the global safe loader or swallowing unrelated internal exceptions.
 
 Scalars resolved or explicitly tagged as YAML null must contain exactly
 `~`, `null`, `Null`, `NULL`, or empty scalar content. Malformed explicit
