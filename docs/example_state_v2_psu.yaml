@@ -1,0 +1,19 @@
+schema_version: v2
+design_intent: Synthetic divider
+version: same
+constraints: {vin_v: 12}
+components:
+  R1: {part_id: R1, kind: resistor, value: 100, max_power_watts: 0.012}
+  R2: {part_id: R2, kind: resistor, value: 1000, max_power_watts: 0.25}
+  COUT: {part_id: COUT, kind: capacitor, value: "470uF", max_voltage: 16}
+rule_evidence:
+  divider: {topology: ideal_unloaded_series_r1_r2_across_vin, source: synthetic ideal DC}
+  output_cap: {dc_voltage_v: 12, source: synthetic fixed supply}
+connectivity:
+  source: synthetic wiring
+  vin_net: N1
+  return_net: N0
+  nets:
+    N1: [{part_id: R1, pin: "1"}, {part_id: COUT, pin: "1"}]
+    N2: [{part_id: R1, pin: "2"}, {part_id: R2, pin: "1"}]
+    N0: [{part_id: R2, pin: "2"}, {part_id: COUT, pin: "2"}]

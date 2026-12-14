@@ -9,17 +9,20 @@ establish electrical safety or functional correctness.
 The current foundation provides strict versioned circuit-state ingress, derived
 state content identity and result models,
 experimental PSU and op-amp rule packs, the `cci` and `circuitci` JSON
-reporters, four legacy golden examples and scoped rule regression tests. The development environment uses
+reporters, four legacy golden examples and scoped rule regression tests. The opt-in
+v2 PSU profile supports typed connectivity and bounded R1/R2 edits with separate before/after verdicts. The development environment uses
 uv, Ruff, mypy, pytest with branch coverage, and prek.
 
 Start with the [CLI reference](02_cli.md) and the
 [illustrative YAML input](example_state_psu.yaml). Do not energize or build
 a circuit based on this example; it returns MISSING_DATA. A JSON `HARD_FAIL` can still return process
 exit code zero; see [issue #12](https://github.com/bio-comp/circuit-ci/issues/12).
+The [v2 state](example_state_v2_psu.yaml) and [value-change plan](example_plan_v1_psu.yaml)
+are synthetic software controls: AUTO_PASS before the edit and HARD_FAIL after it.
 
 ## What is not available
 
-Connectivity-aware design decisions, applied `ProposedChange` verification,
+General connectivity-aware design decisions, applied legacy `ProposedChange` verification,
 executable SPICE staging, measurement-plan execution, WaveForms verification,
 DigiKey and KiCad Happy adapters, architecture-feasibility/build-readiness
 assessment, and physical electrical safety qualification are not implemented

@@ -10,14 +10,33 @@ uv run --locked circuitci docs/example_state_psu.yaml --pack opamp
 uv run --locked cci docs/example_state_psu.yaml --pack psu --out result.json
 ```
 
-The CLI parses YAML or JSON into `CircuitState`, executes the selected *experimental*
-PSU or op-amp rule pack, and writes `LinterResult` JSON to stdout unless
-`--out` is provided. When `--out` is used, stdout reports the output path.
+The CLI parses YAML or JSON into the explicitly dispatched versioned state,
+executes the selected *experimental* pack, and writes ordinary `LinterResult`
+JSON to stdout unless `--out` is provided. When `--out` is used, stdout
+reports the output path. V1 supports PSU and op-amp; opt-in v2 supports PSU only.
 Unrecognized rule-pack names and invalid/missing inputs are CLI errors.
+
+For a v2 PSU state, use the optional `--plan PATH` on either alias:
+
+```bash
+uv run --locked cci docs/example_state_v2_psu.yaml --pack psu --plan docs/example_plan_v1_psu.yaml
+uv run --locked circuitci docs/example_state_v2_psu.yaml --pack psu --plan docs/example_plan_v1_psu.yaml --out report.json
+```
+
+The [state](example_state_v2_psu.yaml) and [plan](example_plan_v1_psu.yaml)
+are synthetic controls; JSON equivalents also work. A valid plan yields a
+paired change report with ordered edit records and `before.state`,
+`before.result`, `after.state`, and `after.result`. The example changes
+R1 from 100 to 1000 ohms and produces AUTO_PASS before, HARD_FAIL after.
+A supported rewire invalidates the divider declaration; the after result
+can be MISSING_DATA. See the [plan contract](01_architecture.md#atomic-change-plans-and-paired-reports).
+Plans on v1 states or the op-amp pack are unsupported; legacy ProposedChange
+parameters are never translated. Validly evaluated paired reports also exit 0,
+including hard and missing-data findings. No gate mode or new subcommand exists.
 
 ### YAML input contract
 
-The input is a single UTF-8 document. Files ending in `.json` (case-insensitive)
+Each state and plan input is a single UTF-8 document; both use the same lexical path. Files ending in `.json` (case-insensitive)
 use strict JSON parsing; all other paths use the existing safe YAML parser.
 There is no fallback from invalid JSON to YAML. JSON duplicate keys, non-finite
 constants and decimal range errors are input errors. YAML input follows the
@@ -26,7 +45,7 @@ non-string scalars. Mapping keys must resolve to
 strings under PyYAML's safe resolver (quote keys such as numeric-looking
 component IDs or YAML 1.1 boolean-like words). Keys must be unique within
 each mapping, at every depth, even when repeated values are identical.
-Ordinary anchors and aliases are permitted subject to the state schema;
+Ordinary anchors and aliases are permitted subject to the relevant schema;
 each referenced mapping is checked before safe construction. Merge keys
 (`<<` with the YAML merge tag), non-string or complex keys, and special
 collection tags such as `!!omap`, `!!pairs` and `!!set` are rejected.
@@ -74,17 +93,21 @@ documented forms below.
 This numeric contract retains valid supported YAML forms without relying
 on the permissiveness of the upstream scalar constructor. No output file
 is created or overwritten on input validation failure; an existing file is unchanged and must not be mistaken for a result
-of the failed invocation. Both parsers feed the same strict v1 schema.
-Omitting `schema_version` uses the bounded v1 legacy migration; unknown
+of the failed invocation. Both parsers feed strict state or plan validation.
+Omitting `schema_version` uses the bounded v1 legacy migration; v2 must be explicit.
+The plan requires explicit `edit_version: v1`. Unknown
 outer or nested fields (including a misspelled `missing_prerequisites`) and
 invalid structured values cause a nonzero input-validation failure without a
-verdict. Schema errors retain the existing nonzero failure behavior;
+verdict. Installed commands report schema and plan-binding/application errors
+on stderr at exit 1 and unsupported pack/state/plan usage at exit 2.
+Schema errors retain the existing nonzero failure behavior;
 this does not introduce a new process-status policy.
 
 The required caller label `version` is preserved in `audit.caller_version`.
-`audit.state_version` is now the derived `sha256:v1:<hex>` content identity,
-not that label. Old reports with only a caller label are not v1-bound.
+`audit.state_version` is the derived `sha256:v1:<hex>` or `sha256:v2:<hex>`
+content identity, not that label. A paired report binds both results separately. Old reports with only a caller label are not v1-bound.
 See the [canonical projection](01_architecture.md#state-ingress-and-content-identity-v1)
+and [v2 projection](01_architecture.md#typed-connectivity-and-identity-v2)
 for numeric, timestamp, mapping and sequence semantics.
 
 
@@ -92,7 +115,8 @@ for numeric, timestamp, mapping and sequence semantics.
 `{"status": "HARD_FAIL", ...}` while the process exits **0**. This makes
 `cci` a *JSON reporter*, not a safe shell/CI policy gate: `set -e` and
 a passing command exit status do not mean the design passed. Consumers must
-parse and evaluate the JSON verdict themselves. The illustrative YAML above
+parse and evaluate the JSON verdict themselves, including the applicable
+nested result in a paired report. The illustrative YAML above
 returns MISSING_DATA because it supplies no scoped rule evidence. See the
 [rule evidence contract](01_architecture.md); statuses are not design-qualified. The future reporter-vs-gate semantics
 and fail-closed exit contract belong to
@@ -100,5 +124,5 @@ and fail-closed exit contract belong to
 the current documentation does not change CLI exit-code behavior.
 
 Planned, not implemented: `cci lint`, `cci verify`, and `cci report`.
-Applying `ProposedChange`, running SPICE, and creating a measurement plan
+Applying legacy `ProposedChange`, arbitrary edits, running SPICE, and creating a measurement plan
 are also **not** supported by the current CLI.

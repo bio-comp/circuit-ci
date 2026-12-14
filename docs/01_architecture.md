@@ -8,21 +8,27 @@
    under explicit, narrow evidence declarations; no schematic inference.
 3. `circuit_ci/core/engine.py` preserves all findings and requires
    explicit rule coverage before approval.
-4. `circuit_ci/cli/app.py` validates input state and emits JSON at the root
+4. `circuit_ci/core/changes.py` applies a bounded closed plan atomically to a
+   validated v2 PSU state; `verify_change` separately evaluates both snapshots.
+5. `circuit_ci/cli/app.py` validates input state and emits JSON at the root
    `cci`/`circuitci` invocation. It currently returns process exit code 0
    for a valid execution even when the JSON verdict is `HARD_FAIL`; see
    [issue #12](https://github.com/bio-comp/circuit-ci/issues/12).
 
 Both rule-pack `lint` functions explicitly reject every non-None `plan` with
-`NotImplementedError` before evaluation. No edit is applied.
+`NotImplementedError` before evaluation. The legacy plan is never translated
+into executable edits. Only the separate v2 PSU `verify_change` path applies a
+closed `ChangePlanV1`, optionally through the root CLI `--plan`.
 `staging/spice.py` and `telemetry/events.py` are **placeholders**, not
 integration adapters. No physical measurement routing is implemented.
 
 ## State ingress and content identity (v1)
 
-The supported state schema uses `schema_version: "v1"`. An omitted version
-is the sole legacy migration: the same v1 fields, defaults and validation
-apply. Explicit null or any other version is invalid. Unknown fields at every
+The original `CircuitState` schema uses `schema_version: "v1"`. An omitted
+version is the sole legacy migration: the same v1 fields, defaults and validation
+apply. Explicit null or any other version is invalid for that model. The
+version dispatcher also accepts explicit `v2` for the separate PSU profile
+below; it never falls back between schemas. Unknown fields at every
 structured level, wrong container/scalar types and non-finite quantities are
 invalid inputs, not engineering findings. Map keys and sequence entries
 retain their declared types. Models validate assignment and revalidate
@@ -91,9 +97,93 @@ Old report packets with only a caller-chosen state_version are not
 v1-bound reports. Compare the derived identity against the expected
 validated input, not merely the caller label.
 
+## Typed connectivity and identity (v2)
+
+Opt in with `schema_version: v2`; `CircuitStateV2` is a separate strict model.
+It has the v1 defaults, scalar normalization, label and UTC timestamp
+semantics, but replaces the entire `netlist_graph` field with required
+`connectivity`. Mixed representations are invalid. Op-amp facts/declarations
+and op-amp pack evaluation are not supported in v2.
+
+`connectivity` requires a nonblank `source`, distinct `vin_net` and
+`return_net` names referencing declared nets, and a map of net names to
+lists of closed terminal records `{part_id, pin}`. IDs are exact nonblank
+strings, not normalized labels. Component keys must equal their `part_id`.
+Only resistor and capacitor facts with logical string pins `"1"` and
+`"2"` are supported. Unknown parts, illegal pins, and repeated endpoints
+within or across nets are invalid. Missing assignments are well-formed
+but incomplete evidence (`STATE_CONNECTIVITY_INCOMPLETE`). Net names
+do not imply wiring or polarity.
+
+The v2 content projection has exactly the v1 content fields except that
+`connectivity` (including source, roles and nets) replaces `netlist_graph`.
+Validate before projection, materialize defaults and nulls, sort only
+each net's terminal list by `(part_id, pin)`, and otherwise preserve v1
+ordering, UTF-8 and numeric normalization. Prefix the same compact
+sorted JSON with ASCII `circuit-ci:state:v2` and one LF. Hash all those
+bytes as `sha256:v2:<lowercase hex>`. Caller `version` and timestamps
+remain outside identity. Reordering maps or net endpoints preserves identity;
+changed assignments or connectivity source change it. The v1 byte domain
+is unchanged. Both pack and identity boundaries revalidate typed instances.
+
+For the v2 PSU profile, divider evaluation additionally requires R1
+between supply and tap, R2 between tap and return, three distinct nets,
+and exactly the two divider terminals at the tap. Resistor pin orientation
+is immaterial. Missing or incompatible topology yields
+`PSU_DIVIDER_TOPOLOGY_UNKNOWN` and no computed wattage findings.
+COUT must span the fixed supply and return, and its separately sourced
+steady DC magnitude must equal the positive `vin_v`; contradictory
+or missing rail evidence blocks approval. Independent applicable COUT
+overvoltage remains HARD even when the divider cannot be evaluated.
+The graph is caller-supplied evidence, not an imported/verified schematic
+or a solver for arbitrary networks.
+
+## Atomic change plans and paired reports
+
+A `ChangePlanV1` requires explicit `edit_version: v1`, full
+`base_state_version: sha256:v2:<hex>`, a nonblank `source`, and a
+nonempty ordered list of closed action-discriminated edits. State and
+edit versions are independent. Only these variants exist:
+
+- `SET_VALUE`: `target_part_id` (R1 or R2), `new_value` (positive finite
+  nominal ohms in the supported numeric domain).
+- `REWIRE`: `target_part_id` (R1 or R2), `pin` (logical string "1" or
+  "2"), `from_net` and `to_net` (exact declared nets). The terminal must
+  actually be assigned to the old net.
+
+Every target must be a matching resistor. Repeated writes to one value
+or terminal, stale digests, unsupported actions, unknown fields or
+unassigned old pins reject the entire plan. The transformation validates
+the plan and isolated base, checks all targets against that base,
+applies the ordered edits to a private snapshot and fully revalidates
+the result before either state is evaluated. No intermediate verdict
+is returned. SET_VALUE preserves ratings and connectivity. A real
+REWIRE replaces the connectivity source with the plan source and clears
+the earlier divider declaration, even if later wiring might appear
+compatible. Fixed-rail COUT evidence is preserved. A no-op leaves state
+content and provenance unchanged.
+
+`circuit_ci.packs.psu.pack.verify_change(state, plan)` returns a typed
+`ChangeReport`. Its JSON has `report_version: v1`, normalized `plan`,
+ordered `edits` with `CHANGED` or `NO_OP` outcomes and exact
+`old_value`/`new_value` or `pin`, `old_net`/`new_net` records,
+and `before` and `after` entries containing `state` and full `result`.
+Each result has its own digest, caller label, pack ID/version and UTC
+audit timestamp. The returned object captures immutable UTF-8 JSON
+bytes; typed accessors decode independent defensive copies.
+Verify the complete expected edit record, both snapshots and both
+findings and audit bindings; a correct hash by itself establishes
+neither authenticity nor a correct evaluation.
+
+See the [synthetic v2 state](example_state_v2_psu.yaml) and
+[synthetic v1 edit plan](example_plan_v1_psu.yaml): R1 changes from 100 to
+1000 ohms, with an unchanged 0.012 W rating. Exact nominal powers are
+36/3025 W before and 9/250 W after, so the result transitions from
+AUTO_PASS to HARD_FAIL with `PSU_RATING_RESISTOR_WATTAGE` on R1.
+
 ## Scoped rule evidence and status semantics
 
-Both packs are version 0.0.2. Evaluation is conditional on validated
+Both v1 pack paths are version 0.0.2; the v2 PSU path reports version 0.0.3. Evaluation is conditional on validated
 caller-supplied facts, not independently verified schematic or measurement
 evidence. A nonempty source string identifies the caller's evidence;
 Circuit-CI does not authenticate it. The state identity binds these supplied
@@ -179,8 +269,9 @@ An absent declaration cannot also name connected capacitors.
 
 [Issue #3](https://github.com/bio-comp/circuit-ci/issues/3) owns the broader
 pin/net connectivity, provenance, applicability and operating envelopes,
-and applied-edit verification contract. The bounded v1 ingress and content
-identity slice does not implement typed connectivity or apply edits.
+and applied-edit verification contract. The bounded v2 PSU slice adds the
+specific typed connectivity and edits above; general applicability, operating
+envelopes, edit types and EDA integration remain unimplemented.
 The scoped declarations above are a limited interface, not a replacement
 for that contract. A passed check does not establish physical acceptance.
 
@@ -188,10 +279,10 @@ for that contract. A passed check does not establish physical acceptance.
 
 1. `StateBuilder` would assemble a sourced, connectivity-aware
    `CircuitState` (**no StateBuilder implementation exists**).
-2. `Proposer` would produce a typed `ProposedChange` (**no Proposer
-   implementation or applying-edit engine exists**).
-3. A future verifier would evaluate validated before/after changes and
-   explicit applicability/coverage checks against sourced engineering rules.
+2. A future `Proposer` would construct a validated plan (**no automated
+   Proposer exists**; legacy `ProposedChange` remains non-executable).
+3. A future general verifier would extend the bounded v2 PSU before/after
+   verification to broader applicability/coverage and sourced engineering rules.
 4. A future decision layer would integrate the present fail-closed rule
    aggregation with qualified simulation and measurement evidence.
 5. Optional SPICE execution and measured hardware observations would provide

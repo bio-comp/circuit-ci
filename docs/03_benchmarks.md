@@ -19,7 +19,13 @@ conditional clean/overstress/unknown cases, precedence, malformed values,
 and deterministic findings, including the 12 V ideal divider counterexample
 and a generated rating-order property test. The v1 identity regressions
 add independent fixed byte/hash vectors, equivalent input controls and
-malformed/direct-state rejection. See the
+malformed/direct-state rejection. The opt-in v2 tests add independent
+fixed byte/hash vectors for the four R1/R2 pairs (100/1000, 1000/1000,
+1000/100, 200/2000 ohms), graph-incompatibility controls, atomic plans,
+defensive paired-report snapshots, report substitution controls, and
+real installed-command parser/output preservation tests. These exercise
+the bounded synthetic PSU profile, not a general circuit solver or
+physical acceptance. See the
 [rule evidence contract](01_architecture.md) for sources and limitations.
 
 ## Proposed comparative benchmark — not performed
