@@ -354,3 +354,46 @@ def test_v2_pack_boundary_rejects_mutation_and_legacy_edits_and_opamp():
     state.connectivity.nets["N0"].append(state.connectivity.nets["N1"][0])
     with pytest.raises(ValueError):
         lint(state)
+
+
+def test_v2_identity_only_sorts_endpoint_lists():
+    raw = fixture()
+    raw["missing_prerequisites"] = ["first", "second"]
+    left = schemas.CircuitStateV2.model_validate(raw)
+    right = left.model_copy(deep=True)
+    right.missing_prerequisites.reverse()
+    original = left.model_dump(mode="python")
+    assert state_identity(left) != state_identity(right)
+    assert left.model_dump(mode="python") == original
+    right = left.model_copy(update={"generated_at": left.generated_at.replace(year=2025)})
+    assert state_identity(left) == state_identity(right)
+
+
+@pytest.mark.parametrize("corruption", ["mutated", "copied", "unchecked"])
+def test_all_boundaries_revalidate_nested_connectivity(corruption):
+    from circuit_ci.packs.psu.pack import lint, verify_change
+
+    state = schemas.CircuitStateV2.model_validate(fixture())
+    if corruption == "mutated":
+        state.connectivity.nets["N0"].append(state.connectivity.nets["N1"][0])
+    elif corruption == "copied":
+        bad = state.connectivity.nets["N1"][0].model_copy(update={"pin": "3"})
+        state.connectivity.nets["N1"][0] = bad
+    else:
+        state.connectivity.nets["N1"][0] = schemas.Terminal.model_construct(part_id="R1", pin="3")
+    request = schemas.ChangePlanV1.model_validate(
+        {
+            "edit_version": "v1",
+            "base_state_version": BASE_ID,
+            "source": "synthetic",
+            "edits": [{"action": "SET_VALUE", "target_part_id": "R1", "new_value": 1000}],
+        }
+    )
+    for boundary in (
+        schemas.CircuitStateV2.model_validate,
+        canonical_state_bytes,
+        lint,
+        lambda candidate: verify_change(candidate, request),
+    ):
+        with pytest.raises(ValueError):
+            boundary(state)

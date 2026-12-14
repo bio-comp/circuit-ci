@@ -176,6 +176,9 @@ def _load_input(path: Path, param_hint: str) -> object:
     except UnicodeDecodeError as error:
         raise typer.BadParameter("input must be valid UTF-8", param_hint=param_hint) from error
 
+    except OSError as error:
+        raise typer.BadParameter("input must be a readable file", param_hint=param_hint) from error
+
     if path.suffix.lower() == ".json":
         try:
             return load_json_data(source)
@@ -207,13 +210,16 @@ def _load_plan(path: Path) -> ChangePlanV1:
 
 @app.command()
 def lint(
-    state: Path = typer.Argument(..., exists=True, readable=True, help="CircuitState YAML or JSON"),
+    state: Path = typer.Argument(
+        ..., exists=True, readable=True, dir_okay=False, help="CircuitState YAML or JSON"
+    ),
     pack: str = typer.Option("psu", help="Pack: psu | opamp"),
     out: Optional[Path] = typer.Option(None, help="Write JSON result to file"),
     plan: Optional[Path] = typer.Option(
         None,
         exists=True,
         readable=True,
+        dir_okay=False,
         help="Verify an ordered v1 change plan against v2 PSU state",
     ),
 ) -> None:

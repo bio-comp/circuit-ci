@@ -228,3 +228,27 @@ def test_valid_aliases_and_numeric_forms(tmp_path):
     result = invoke("cci", state, request)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)["after"]["state"]["components"]["R1"]["value"] == 1000
+
+
+@pytest.mark.parametrize("alias,suffix", [("cci", "yaml"), ("circuitci", "json")])
+def test_plan_accepts_representable_subnormal(alias, suffix, tmp_path):
+    state, request = inputs(tmp_path, suffix, [value_edit("R1", 5e-324)])
+    result = invoke(alias, state, request)
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["edits"][0]["new_value"].hex() == "0x0.0000000000001p-1022"
+    assert payload["after"]["state"]["components"]["R1"]["value"] == 5e-324
+    assert payload["after"]["result"]["status"] == "AUTO_PASS"
+
+
+@pytest.mark.parametrize("target", ["state", "plan"])
+def test_directory_is_controlled_input_failure(target, tmp_path):
+    state, request = inputs(tmp_path, "yaml")
+    if target == "state":
+        state = tmp_path
+    else:
+        request = tmp_path
+    out = tmp_path / "report.json"
+    out.write_bytes(SENTINEL)
+    assert_invalid(invoke("cci", state, request, out), 2)
+    assert out.read_bytes() == SENTINEL
