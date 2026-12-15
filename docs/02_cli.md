@@ -43,12 +43,20 @@ the state or plan input, including alternate relative path spellings and
 existing hard-link aliases (filesystem device and inode identity). A final
 symbolic-link destination is rejected, even if it points to a different
 file or is dangling; a symbolic link in a parent-directory path is allowed.
-Directories and other nonregular destination entries are rejected.
+The operand must name a file: a trailing separator or terminal dot or
+parent component is a usage error, even if stripping it would name a
+regular or absent file. Intermediate dot components and dots in file names
+are allowed. The parent path must resolve through the filesystem, following
+directory links before parent steps; invalid intermediate components are
+not simplified away. Directories and other nonregular destination entries
+are rejected.
 
 After successful validation and evaluation, the complete JSON is written
 and closed in a uniquely named temporary file in the destination directory.
-The destination is checked again and the temporary file atomically replaces
-the destination entry using the filesystem's rename operation. An existing
+Both destination checks and staging use the resolved parent directory,
+without following the final entry. The destination is checked again and
+the temporary file atomically replaces the destination entry using the
+filesystem's rename operation. An existing
 report's other hard links are not modified. The new entry has the temporary
 file's restrictive permissions (on POSIX, normally 0600, subject to the
 process umask), ownership and other metadata; the previous inode and its
@@ -61,8 +69,8 @@ error during delivery is an execution failure (exit 1). Both produce a
 diagnostic on stderr, no stdout and no success receipt. A failed write or
 replacement leaves any prior report unchanged, or an absent report absent.
 The staging file is removed on failure when filesystem permissions and
-availability permit cleanup. The success receipt is emitted only after
-replacement completes. Consumers must not interpret a retained prior
+availability permit cleanup. The success receipt echoes the supplied operand
+only after replacement completes. Consumers must not interpret a retained prior
 report as the result of a failed invocation. Input-validation behavior,
 stdout-only JSON and reporter exit zero for a successfully delivered
 non-passing engineering verdict remain unchanged.

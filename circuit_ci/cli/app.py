@@ -261,21 +261,33 @@ def _check_output_destination(out: Path, inputs: tuple[Path, ...]) -> None:
             )
 
 
-def _write_report(out: Path, text: str, inputs: tuple[Path, ...]) -> None:
+def _write_report(out: str, text: str, inputs: tuple[Path, ...]) -> None:
     """Stage a complete report beside its destination before replacing that entry."""
+    # Retain directory-only syntax until validation; Path would discard a
+    # terminal separator or dot component and could name a different entry.
+    parent, name = os.path.split(out)
+    if name in {"", ".", ".."}:
+        raise typer.BadParameter("output must name a regular file", param_hint="--out")
     temporary: Path | None = None
     try:
-        _check_output_destination(out, inputs)
+        parent = parent or os.curdir
+        # Check the raw parent through the filesystem before resolution: an
+        # invalid intermediate component must not disappear through "..".
+        os.stat(parent)
+        # Resolve only the parent, following links before parent steps. tempfile
+        # otherwise applies lexical abspath, which can stage in the wrong directory.
+        destination = Path(os.path.realpath(parent, strict=True)) / name
+        _check_output_destination(destination, inputs)
         try:
             with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=out.parent, prefix=".cci-", delete=False
+                mode="w", encoding="utf-8", dir=destination.parent, prefix=".cci-", delete=False
             ) as stream:
                 temporary = Path(stream.name)
                 stream.write(text)
             # Recheck after the complete write; the caller must keep path bindings
             # stable during the invocation. Never open an existing report for writing.
-            _check_output_destination(out, inputs)
-            os.replace(temporary, out)
+            _check_output_destination(destination, inputs)
+            os.replace(temporary, destination)
             temporary = None  # The staged entry has been consumed.
         finally:
             if temporary is not None:
@@ -291,7 +303,9 @@ def lint(
         ..., exists=True, readable=True, dir_okay=False, help="CircuitState YAML or JSON"
     ),
     pack: str = typer.Option("psu", help="Pack: psu | opamp"),
-    out: Optional[Path] = typer.Option(None, help="Write JSON result to file"),
+    out: Optional[str] = typer.Option(
+        None, metavar="PATH", help="Write JSON result to a distinct file"
+    ),
     plan: Optional[Path] = typer.Option(
         None,
         exists=True,

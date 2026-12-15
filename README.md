@@ -36,9 +36,10 @@ success. In particular, a JSON `HARD_FAIL` verdict can return shell exit code
 policy (ordinary `status`, or `before.result.status` and `after.result.status` in a change report); it must not use the current CLI as a fail-closed design gate. The
 reporter/gate exit contract is owned by
 [issue #12](https://github.com/bio-comp/circuit-ci/issues/12).
-The optional `--out` destination must be distinct from all inputs; reports
-are staged and atomically replaced, and output failures return nonzero
-without a success receipt. See the [output-file contract](docs/02_cli.md#output-file-contract).
+The optional `--out` destination must name a distinct file, not a
+directory-only spelling or final symbolic link; reports are staged in the
+filesystem-resolved parent directory and atomically replaced. Output
+failures return nonzero without a success receipt. See the [output-file contract](docs/02_cli.md#output-file-contract).
 Invalid or ambiguous YAML is rejected before rule evaluation; no result is
 written. Mapping keys must be unique strings and YAML merge keys are
 unsupported. See the [CLI YAML input contract](docs/02_cli.md#yaml-input-contract)

@@ -308,3 +308,166 @@ def test_unexpected_programming_error_is_not_translated_to_output_error(alias, t
     assert_preserved(before)
     assert out.read_bytes() == SENTINEL
     assert set(tmp_path.iterdir()) == set(before) | {out}
+
+
+def invoke_raw(alias, state, plan, raw, cwd, *, driver=None, receipt=None):
+    script = str(Path(sys.executable).with_name(alias))
+    args = [script, str(state), "--pack", "psu"]
+    if plan is not None:
+        args.extend(["--plan", str(plan)])
+    args.extend(["--out", raw])
+    if driver is not None:
+        args = [sys.executable, "-B", "-c", driver, str(receipt), *args]
+    return subprocess.run(args, cwd=cwd, capture_output=True, check=False)
+
+
+def tree_snapshot(root):
+    return {
+        p.relative_to(root): (
+            ("link", os.readlink(p))
+            if p.is_symlink()
+            else ("directory",)
+            if p.is_dir()
+            else ("file", p.read_bytes())
+        )
+        for p in root.rglob("*")
+    }
+
+
+@pytest.mark.parametrize("alias", ["cci", "circuitci"])
+@pytest.mark.parametrize("mode", ["ordinary", "paired"])
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("ending", ["/", "/.", "///"])
+@pytest.mark.parametrize("absolute", [False, True])
+def test_directory_only_output_spelling(alias, mode, existing, ending, absolute, tmp_path):
+    state, plan = report_inputs(tmp_path, mode, "HARD_FAIL")
+    actual = tmp_path / "actual"
+    actual.mkdir()
+    prior = actual / "prev.json"
+    if existing:
+        prior.write_bytes(SENTINEL)
+    before = tree_snapshot(tmp_path)
+    raw = str(prior if absolute else prior.relative_to(tmp_path)) + ending
+    result = invoke_raw(alias, state, plan, raw, tmp_path)
+    assert_output_error(result)
+    assert result.returncode == 2
+    assert tree_snapshot(tmp_path) == before
+
+
+STAGING_DRIVER = """
+import json
+import os
+import runpy
+import sys
+from pathlib import Path
+receipt, alias, *args = sys.argv[1:]
+events = []
+def audit(event, args):
+    if event == "tempfile.mkstemp":
+        path = Path(args[0])
+        if path.name.startswith(".cci-"):
+            st = path.parent.stat()
+            events.append([str(path), st.st_dev, st.st_ino])
+sys.addaudithook(audit)
+sys.argv = [alias, *args]
+try:
+    runpy.run_path(alias, run_name="__main__")
+finally:
+    Path(receipt).write_text(json.dumps(events))
+"""
+
+
+@pytest.mark.parametrize("alias", ["cci", "circuitci"])
+@pytest.mark.parametrize("mode", ["ordinary", "paired"])
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize(
+    "spelling", ["actual/./prev..json", "nav/direct/prev..json", "nav/jump/../prev..json"]
+)
+@pytest.mark.parametrize("readonly_nav", [False, True])
+def test_staging_beside_resolved_destination(
+    alias, mode, existing, spelling, readonly_nav, tmp_path
+):
+    case = tmp_path / "case"
+    case.mkdir()
+    state, plan = report_inputs(case, mode, "MISSING_DATA")
+    nav, actual = case / "nav", case / "actual"
+    nav.mkdir()
+    (actual / "leaf").mkdir(parents=True)
+    (nav / "jump").symlink_to(actual / "leaf", target_is_directory=True)
+    (nav / "direct").symlink_to(actual, target_is_directory=True)
+    (nav / "unrelated").write_bytes(b"keep nav")
+    (actual / "unrelated").write_bytes(b"keep actual")
+    prior = actual / "prev..json"
+    if existing:
+        prior.write_bytes(SENTINEL)
+    assert (nav / "jump" / "..").samefile(actual)
+    before = tree_snapshot(case)
+    actual_identity = actual.stat()
+    receipt = tmp_path / "staging.json"
+    if readonly_nav:
+        nav.chmod(0o555)
+    try:
+        if readonly_nav and (os.access(nav, os.W_OK) or not os.access(nav, os.X_OK)):
+            pytest.skip("requires an unprivileged searchable, non-writable directory")
+        result = invoke_raw(
+            alias, state, plan, spelling, case, driver=STAGING_DRIVER, receipt=receipt
+        )
+    finally:
+        nav.chmod(0o755)
+    assert result.returncode == 0, result.stderr
+    assert not result.stderr and result.stdout.startswith(b"wrote ")
+    events = json.loads(receipt.read_bytes())
+    assert len(events) == 1
+    staged, dev, ino = events[0]
+    assert (dev, ino) == (actual_identity.st_dev, actual_identity.st_ino)
+    assert not Path(staged).exists()
+    assert_verdict(json.loads(prior.read_bytes()), mode, "MISSING_DATA")
+    before[prior.relative_to(case)] = ("file", prior.read_bytes())
+    assert tree_snapshot(case) == before
+
+
+@pytest.mark.parametrize("alias", ["cci", "circuitci"])
+@pytest.mark.parametrize("target", ["ordinary", "paired-state", "paired-plan"])
+def test_alias_under_symlink_parent_step(alias, target, tmp_path):
+    mode = "ordinary" if target == "ordinary" else "paired"
+    state, plan = report_inputs(tmp_path, mode, "AUTO_PASS")
+    nav, actual = tmp_path / "nav", tmp_path / "actual"
+    nav.mkdir()
+    (actual / "leaf").mkdir(parents=True)
+    (nav / "jump").symlink_to(actual / "leaf", target_is_directory=True)
+    selected = plan if target == "paired-plan" else state
+    assert selected is not None
+    os.link(selected, actual / "aliased.json")
+    assert (nav / "jump" / ".." / "aliased.json").samefile(selected)
+    before = tree_snapshot(tmp_path)
+    result = invoke_raw(alias, state, plan, "nav/jump/../aliased.json", tmp_path)
+    assert_output_error(result)
+    assert result.returncode == 2
+    assert tree_snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("alias", ["cci", "circuitci"])
+@pytest.mark.parametrize("parent", ["absent", "regular"])
+def test_invalid_intermediate_parent_not_simplified(alias, parent, tmp_path):
+    state, plan = report_inputs(tmp_path, "paired", "AUTO_PASS")
+    (tmp_path / "regular").write_bytes(b"not a directory")
+    (tmp_path / "prev.json").write_bytes(SENTINEL)
+    before = tree_snapshot(tmp_path)
+    result = invoke_raw(alias, state, plan, parent + "/../prev.json", tmp_path)
+    assert_output_error(result)
+    assert result.returncode == 1
+    assert tree_snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("alias", ["cci", "circuitci"])
+@pytest.mark.parametrize("invalid", ["state", "plan"])
+def test_input_validation_precedes_directory_only_output(alias, invalid, tmp_path):
+    state, plan = report_inputs(tmp_path, "paired", "AUTO_PASS")
+    assert plan is not None
+    (state if invalid == "state" else plan).write_bytes(b"{")
+    before = tree_snapshot(tmp_path)
+    result = invoke_raw(alias, state, plan, "prev.json/", tmp_path)
+    assert result.returncode == 2
+    assert result.stdout == b"" and invalid.encode() in result.stderr
+    assert b"Traceback" not in result.stderr
+    assert tree_snapshot(tmp_path) == before
