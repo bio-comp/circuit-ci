@@ -34,6 +34,23 @@ Plans on v1 states or the op-amp pack are unsupported; legacy ProposedChange
 parameters are never translated. Validly evaluated paired reports also exit 0,
 including hard and missing-data findings. No gate mode or new subcommand exists.
 
+### V1 op-amp decoupling references
+
+Quote identifiers in YAML when their spelling matters. Component keys and
+stored IDs retain their exact spelling; decoupling references use the
+existing scoped whitespace trimming. A required reference must resolve
+to a nonblank, unique canonical key whose stored ID also matches and whose
+kind is capacitor. If a state contains both `"C1"` and `" C1 "`, either
+reference spelling is unresolved (regardless of the competing part's kind).
+A lone padded component key is also unresolved; canonicalize the key and
+stored ID and remove any competing key. A padded reference to an otherwise
+unique canonical capacitor remains valid. The op-amp pack (version 0.0.3)
+reports OPAMP_DECOUPLING_UNKNOWN and incomplete mandatory coverage for
+unresolved references; independent HARD findings still take precedence.
+This is a successfully reported non-passing verdict (exit 0), not a new
+input-validation or gate policy. The validated-state digest is unchanged.
+See the [op-amp rule contract](01_architecture.md#op-amp-pack).
+
 ### PSU rating messages
 
 Read the status and structured findings for the decision. The message

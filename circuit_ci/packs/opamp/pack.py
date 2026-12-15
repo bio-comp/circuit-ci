@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from collections import Counter
+
+from pydantic import TypeAdapter
+
 from ...core.engine import PackMeta, RuleCheck, build_pack_result, missing
 from ...core.schemas import (
     CircuitState,
@@ -7,12 +11,18 @@ from ...core.schemas import (
     Finding,
     LinterResult,
     ProposedChange,
+    ScopedEvidence,
     Severity,
     State,
+    Utf8Text,
     validate_state,
 )
 
-PACK = PackMeta(pack_id="electronics_opamp", version="0.0.2")
+PACK = PackMeta(pack_id="electronics_opamp", version="0.0.3")
+
+# Use the same string validator/configuration as OpampEvidence references,
+# rather than Python str.strip (whose Unicode whitespace set differs).
+_REFERENCE_NAMES = TypeAdapter(list[Utf8Text], config=ScopedEvidence.model_config)
 
 
 def _check_paths(state: CircuitState, *, bias: bool) -> RuleCheck:
@@ -26,6 +36,11 @@ def _check_paths(state: CircuitState, *, bias: bool) -> RuleCheck:
             "Cannot reconcile declarations with untyped netlist_graph",
             "netlist_graph",
         )
+    # Count *all* component keys in the trimmed evidence namespace. A
+    # canonical capacitor must not win over another key in the same group.
+    key_counts: Counter[str] = (
+        Counter(_REFERENCE_NAMES.validate_python(list(state.components))) if not bias else Counter()
+    )
     complete = True
     for key in opamps:
         evidence = state.rule_evidence.opamps.get(key)
@@ -51,7 +66,9 @@ def _check_paths(state: CircuitState, *, bias: bool) -> RuleCheck:
             and (
                 not evidence.decoupling_capacitors
                 or any(
-                    (part := state.components.get(cap_id)) is None
+                    not cap_id
+                    or key_counts[cap_id] != 1
+                    or (part := state.components.get(cap_id)) is None
                     or part.kind != "capacitor"
                     or part.part_id != cap_id
                     for cap_id in evidence.decoupling_capacitors

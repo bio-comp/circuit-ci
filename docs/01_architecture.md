@@ -193,7 +193,7 @@ AUTO_PASS to HARD_FAIL with `PSU_RATING_RESISTOR_WATTAGE` on R1.
 
 ## Scoped rule evidence and status semantics
 
-Both v1 pack paths are version 0.0.2; the v2 PSU path reports version 0.0.3. Evaluation is conditional on validated
+The v1 PSU path reports pack version 0.0.2; the v1 op-amp and v2 PSU paths report version 0.0.3. Evaluation is conditional on validated
 caller-supplied facts, not independently verified schematic or measurement
 evidence. A nonempty source string identifies the caller's evidence;
 Circuit-CI does not authenticate it. The state identity binds these supplied
@@ -276,7 +276,18 @@ required** supply decoupling and DC bias-return paths for that device:
 
 - `decoupling` is `connected`, `absent` or `unknown`. Connected
   additionally requires a nonempty `decoupling_capacitors` list of
-  matching capacitor IDs. Explicit absence of a required path is CONFLICT,
+  matching capacitor IDs. In v1, a normalized reference must be nonblank
+  and identify exactly one component key under the same scoped-evidence
+  whitespace trimming. That key and its stored part ID must both exactly
+  equal the normalized reference, and the part must be a capacitor.
+  Every component kind counts toward ambiguity: e.g., keys `"C1"` and
+  `" C1 "` prevent either spelling from establishing decoupling, regardless
+  of kind or insertion order. A uniquely padded key is also ineligible;
+  make its key and stored ID canonical and remove any competing key before
+  supplying the reference. A padded reference to a unique canonical
+  capacitor is still accepted. Any unresolved required reference yields
+  OPAMP_DECOUPLING_UNKNOWN and incomplete coverage, not partial approval.
+  Explicit absence of a required path is CONFLICT,
   not a universal hard rating violation.
 - `bias_return` is `present`, `absent` or `unknown`. Explicit
   absence of a required DC return path is HARD. A return need not be a
@@ -286,6 +297,15 @@ A name, capacitor value, or free-text AC-coupling intent cannot establish
 connectivity. These scoped assertions are not pin-level graph analysis or
 qualification of decoupling values, layout, impedance, or bias performance.
 An absent declaration cannot also name connected capacitors.
+
+The version 0.0.3 op-amp pack withholds ambiguous references without
+changing v1 canonical bytes or the identity domain. Component keys, IDs,
+internal whitespace and case remain unchanged; only scoped evidence
+references and sources undergo the existing validation-time trimming.
+Equivalent trimmed references to the same ambiguous component set
+still have the same content identity and now both withhold the connected
+conclusion. Pack version distinguishes the changed evaluation semantics,
+not a new state or report schema.
 
 ### Engineering basis and remaining contract
 
