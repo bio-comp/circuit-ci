@@ -320,7 +320,10 @@ def test_unexpected_scalar_constructor_failure_propagates(
         (cli_module, "_check_yaml_nodes", IndexError("internal node check bug")),
         (cli_module.CircuitState, "model_validate", yaml.YAMLError("internal model bug")),
         (cli_module, "lint_psu", ValueError("internal rule bug")),
-        (Path, "write_text", ValueError("internal persistence bug")),
+        # The reporter no longer opens the destination with Path.write_text.
+        # Inject the same unexpected ValueError at the actual persistence
+        # boundary, after staging, and retain the exact exception oracle.
+        (cli_module.os, "replace", ValueError("internal persistence bug")),
     ],
 )
 def test_unexpected_non_scalar_failure_propagates(
@@ -338,6 +341,8 @@ def test_unexpected_non_scalar_failure_propagates(
     assert result.exit_code == 1
     assert result.stdout == ""
     assert not (tmp_path / "result.json").exists()
+    assert path.read_bytes() == PSU.encode()
+    assert set(tmp_path.iterdir()) == {path}
 
 
 @pytest.mark.parametrize("document", [PSU.encode(), MALFORMED_BYTES[0], MALFORMED_BYTES[2]])
