@@ -24,7 +24,7 @@ uv build
 For the bounded v2 PSU change slice, the focused regression suite is:
 
 ```bash
-uv run --locked pytest --randomly-seed=42 tests/test_connectivity.py tests/test_changes.py tests/test_change_cli.py tests/test_yaml_ingress.py
+uv run --locked pytest --randomly-seed=42 tests/test_connectivity.py tests/test_changes.py tests/test_change_cli.py tests/test_yaml_ingress.py tests/test_rating_reports.py
 uv run --locked cci docs/example_state_v2_psu.yaml --pack psu --plan docs/example_plan_v1_psu.yaml
 ```
 

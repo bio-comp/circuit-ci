@@ -34,6 +34,16 @@ Plans on v1 states or the op-amp pack are unsupported; legacy ProposedChange
 parameters are never translated. Validly evaluated paired reports also exit 0,
 including hard and missing-data findings. No gate mode or new subcommand exists.
 
+### PSU rating messages
+
+Read the status and structured findings for the decision. The message
+keeps the nominal rating digits and may show an exact fraction in watts
+when rounding would obscure the comparison. For example, a 12 V source
+across an ideal unloaded 100 Ω and 1002 Ω pair can yield
+`3600/303601 W > supplied rating 0.01185766845300246 W` for R1.
+The fraction describes the nominal calculation. It conveys no measured
+precision. See the [calculation contract](01_architecture.md).
+
 ### Output-file contract
 
 For ordinary and paired reports, `--out PATH` accepts a new report file or

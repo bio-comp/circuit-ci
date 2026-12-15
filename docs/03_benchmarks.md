@@ -30,6 +30,12 @@ the bounded synthetic PSU profile, not a general circuit solver or
 physical acceptance. See the
 [rule evidence contract](01_architecture.md) for sources and limitations.
 
+The rating-message controls in `tests/test_rating_reports.py` compare
+displayed quantities with independent voltage-drop calculations. They
+cover equality and adjacent ratings, powers beyond the finite float
+range, caller decimal settings, both installed aliases and paired output.
+The synthetic ratings test software boundaries only.
+
 ## Proposed comparative benchmark — not performed
 
 A future study **could** compare an LLM-only design-proposal baseline against

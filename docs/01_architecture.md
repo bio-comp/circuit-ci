@@ -235,6 +235,21 @@ representations in rational
 arithmetic; tolerance, temperature derating, source/load variation and
 transient analysis are not performed.
 
+The series calculation follows Scherz and Monk, *Practical Electronics
+for Inventors*, fourth edition, §2.12.3, Fig. 2.43 (pp. 55–56). Across
+9 V, an unloaded 1 kΩ and 2 kΩ pair draws 3 mA and dissipates 9 mW
+and 18 mW respectively. The sizing guidance in §2.12.1 (p. 51) is a
+design consideration. This check uses the supplied nominal rating
+and a strict greater-than comparison.
+
+The reporter preserves the decimal digits of the stored nominal ratings
+and COUT voltage. Only after establishing a resistor overload does it
+round calculated power to nine significant digits, with ties to even
+in a private decimal context. If the absolute rounding error reaches
+or exceeds the actual excess over the rating, it prints the exact
+rational power in watts instead. This keeps the displayed inequality
+true even when converting the power to a float would erase the excess.
+
 The `rule_evidence.output_cap` declaration supplies a finite nonnegative
 steady DC voltage magnitude across COUT terminals (`dc_voltage_v`)
 and source; `target_v_out` is not a terminal-voltage observation.

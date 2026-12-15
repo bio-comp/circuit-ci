@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from decimal import Decimal, localcontext
+from decimal import MAX_EMAX, MIN_EMIN, ROUND_HALF_EVEN, Context, Decimal
 from fractions import Fraction
 from math import isfinite
 
@@ -34,10 +34,24 @@ def _positive(value: float | str | None) -> float | None:
     return number if isfinite(number) and number > 0 else None
 
 
-def _watts_text(power: Fraction) -> str:
-    with localcontext() as context:
-        context.prec = 18
-        return format(Decimal(power.numerator) / Decimal(power.denominator), ".9g")
+def _nominal_text(value: float) -> str:
+    """Keep every digit of the nominal decimal, omitting only a trailing .0."""
+    return str(value).removesuffix(".0")
+
+
+def _watts_text(power: Fraction, limit: Fraction) -> str:
+    """Render an already established overload without hiding its direction."""
+    # Use a private context for the single rounding step. Callers can set
+    # traps, rounding and exponent limits even when precision is overridden.
+    context = Context(
+        prec=9, rounding=ROUND_HALF_EVEN, Emin=MIN_EMIN, Emax=MAX_EMAX, clamp=0, traps=[]
+    )
+    shown = context.divide(Decimal(power.numerator), Decimal(power.denominator))
+    # If the display error could account for the entire excess, give the
+    # exact ratio instead. Converting both sides to float can erase the gap.
+    if abs(power - Fraction(shown)) >= power - limit:
+        return str(power)
+    return format(shown, "g")
 
 
 def _part_nets(state: CircuitStateV2, part_id: str) -> set[str]:
@@ -142,14 +156,14 @@ def check_divider_resistor_dissipation(state: State) -> RuleCheck:
                     *facts,
                 ).findings
             )
-        elif power > Fraction(str(rating)):
+        elif power > (limit := Fraction(str(rating))):
             findings.append(
                 Finding(
                     rule_id="PSU_RATING_RESISTOR_WATTAGE",
                     severity=Severity.HARD,
                     message=(
                         f"{part.part_id}: calculated nominal ideal DC power "
-                        f"{_watts_text(power)} W > supplied rating {rating:g} W"
+                        f"{_watts_text(power, limit)} W > supplied rating {_nominal_text(rating)} W"
                     ),
                     facts_used=facts,
                 )
@@ -218,8 +232,8 @@ def check_cap_voltage_rating(state: State) -> RuleCheck:
                     rule_id="PSU_RATING_CAP_VOLTAGE",
                     severity=Severity.HARD,
                     message=(
-                        f"COUT supplied steady DC voltage {evidence.dc_voltage_v:g} V "
-                        f"> supplied rating {rating:g} V"
+                        f"COUT supplied steady DC voltage {_nominal_text(evidence.dc_voltage_v)} V "
+                        f"> supplied rating {_nominal_text(rating)} V"
                     ),
                     facts_used=facts,
                 ),
