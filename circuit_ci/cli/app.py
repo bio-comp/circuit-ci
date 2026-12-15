@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
+import tempfile
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from math import isfinite
@@ -241,6 +244,47 @@ def _load_plan(path: Path) -> ChangePlanV1:
     return ChangePlanV1.model_validate(_load_input(path, "plan"))
 
 
+def _check_output_destination(out: Path, inputs: tuple[Path, ...]) -> None:
+    """Reject input aliases and nonregular destinations without opening them."""
+    try:
+        destination = out.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(destination.st_mode):
+        raise typer.BadParameter("output must not be a symbolic link", param_hint="--out")
+    if not stat.S_ISREG(destination.st_mode):
+        raise typer.BadParameter("output must be a regular file", param_hint="--out")
+    for source in inputs:
+        if os.path.samestat(destination, source.stat()):
+            raise typer.BadParameter(
+                "output must be distinct from the state and plan inputs", param_hint="--out"
+            )
+
+
+def _write_report(out: Path, text: str, inputs: tuple[Path, ...]) -> None:
+    """Stage a complete report beside its destination before replacing that entry."""
+    temporary: Path | None = None
+    try:
+        _check_output_destination(out, inputs)
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=out.parent, prefix=".cci-", delete=False
+            ) as stream:
+                temporary = Path(stream.name)
+                stream.write(text)
+            # Recheck after the complete write; the caller must keep path bindings
+            # stable during the invocation. Never open an existing report for writing.
+            _check_output_destination(out, inputs)
+            os.replace(temporary, out)
+            temporary = None  # The staged entry has been consumed.
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+    except OSError as error:
+        typer.echo(f"Cannot write output {out}: {error}", err=True)
+        raise typer.Exit(1) from None
+
+
 @app.command()
 def lint(
     state: Path = typer.Argument(
@@ -274,8 +318,9 @@ def lint(
 
     payload = json.loads(res.model_dump_json())
     text = json.dumps(payload, indent=2, sort_keys=True)
-    if out:
-        out.write_text(text, encoding="utf-8")
+    if out is not None:
+        inputs = (state,) if plan is None else (state, plan)
+        _write_report(out, text, inputs)
         typer.echo(f"wrote {out}")
     else:
         typer.echo(text)

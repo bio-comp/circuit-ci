@@ -34,6 +34,44 @@ Plans on v1 states or the op-amp pack are unsupported; legacy ProposedChange
 parameters are never translated. Validly evaluated paired reports also exit 0,
 including hard and missing-data findings. No gate mode or new subcommand exists.
 
+### Output-file contract
+
+For ordinary and paired reports, `--out PATH` accepts a new report file or
+intentionally replaces an existing **distinct regular file**. The parent
+directory must already exist. The reporter rejects a destination identifying
+the state or plan input, including alternate relative path spellings and
+existing hard-link aliases (filesystem device and inode identity). A final
+symbolic-link destination is rejected, even if it points to a different
+file or is dangling; a symbolic link in a parent-directory path is allowed.
+Directories and other nonregular destination entries are rejected.
+
+After successful validation and evaluation, the complete JSON is written
+and closed in a uniquely named temporary file in the destination directory.
+The destination is checked again and the temporary file atomically replaces
+the destination entry using the filesystem's rename operation. An existing
+report's other hard links are not modified. The new entry has the temporary
+file's restrictive permissions (on POSIX, normally 0600, subject to the
+process umask), ownership and other metadata; the previous inode and its
+metadata are not retained. Creation and replacement require the applicable
+parent-directory permissions; a read-only destination file alone does not
+necessarily prevent directory-entry replacement. No directories are created.
+
+A rejected destination is a usage error (exit 2); an expected filesystem
+error during delivery is an execution failure (exit 1). Both produce a
+diagnostic on stderr, no stdout and no success receipt. A failed write or
+replacement leaves any prior report unchanged, or an absent report absent.
+The staging file is removed on failure when filesystem permissions and
+availability permit cleanup. The success receipt is emitted only after
+replacement completes. Consumers must not interpret a retained prior
+report as the result of a failed invocation. Input-validation behavior,
+stdout-only JSON and reporter exit zero for a successfully delivered
+non-passing engineering verdict remain unchanged.
+
+These guarantees apply to ordinary filesystem operation with stable path
+bindings and atomic same-directory replacement. They are not a guarantee
+against concurrent path/input modification, a hostile filesystem, or
+power-loss durability; the caller must keep inputs and paths stable.
+
 ### YAML input contract
 
 Each state and plan input is a single UTF-8 document; both use the same lexical path. Files ending in `.json` (case-insensitive)
