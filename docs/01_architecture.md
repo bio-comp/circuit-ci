@@ -237,10 +237,15 @@ transient analysis are not performed.
 
 The series calculation follows Scherz and Monk, *Practical Electronics
 for Inventors*, fourth edition, §2.12.3, Fig. 2.43 (pp. 55–56). Across
-9 V, an unloaded 1 kΩ and 2 kΩ pair draws 3 mA and dissipates 9 mW
-and 18 mW respectively. The sizing guidance in §2.12.1 (p. 51) is a
-design consideration. This check uses the supplied nominal rating
-and a strict greater-than comparison.
+9 V from N1 to N0 (0 V), R1 = 1 kΩ between N1 and N2 and R2 = 2 kΩ
+between N2 and N0, with no other terminal at N2, give a 6 V tap and
+3 V and 6 V drops. The shared 3 mA current yields 9 mW and 18 mW
+respectively, totaling 27 mW of source power. COUT spans N1 and N0.
+A load at N2 changes the division (§2.12.3, Example 3, p. 57);
+the unloaded calculation is withheld for that topology. The sizing
+guidance in §2.12.1 (p. 51) is a design consideration: equality to a
+supplied nominal rating means no strict exceedance, not design headroom.
+This check uses the supplied nominal rating and a strict greater-than comparison.
 
 The reporter preserves the decimal digits of the stored nominal ratings
 and COUT voltage. Only after establishing a resistor overload does it
@@ -249,13 +254,17 @@ in a private decimal context. If the absolute rounding error reaches
 or exceeds the actual excess over the rating, it prints the exact
 rational power in watts instead. This keeps the displayed inequality
 true even when converting the power to a float would erase the excess.
+The exact numerator and denominator are rendered in fixed-point decimal
+without changing the caller's decimal context or integer-string conversion
+limit, including the integer-only spelling when the denominator is one.
 
 The `rule_evidence.output_cap` declaration supplies a finite nonnegative
 steady DC voltage magnitude across COUT terminals (`dc_voltage_v`)
 and source; `target_v_out` is not a terminal-voltage observation.
-A matching COUT capacitor and finite positive applicable DC rating are
-required. Voltage greater than that rating is HARD. The former universal
-1.25 multiplier is removed: a derating policy requires part/conditions-specific
+DC working voltage concerns the capacitor terminals (Scherz and Monk,
+fourth edition, §3.6.7, pp. 329–330). A matching COUT capacitor and finite
+positive applicable DC rating are required. Voltage greater than that rating
+is HARD. The former universal 1.25 multiplier is removed: a derating policy requires part/conditions-specific
 evidence. Polarity, ripple, transients, capacitance, ESR, lifetime and thermal
 constraints are not evaluated.
 

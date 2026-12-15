@@ -46,11 +46,15 @@ def _watts_text(power: Fraction, limit: Fraction) -> str:
     context = Context(
         prec=9, rounding=ROUND_HALF_EVEN, Emin=MIN_EMIN, Emax=MAX_EMAX, clamp=0, traps=[]
     )
-    shown = context.divide(Decimal(power.numerator), Decimal(power.denominator))
+    numerator, denominator = Decimal(power.numerator), Decimal(power.denominator)
+    shown = context.divide(numerator, denominator)
     # If the display error could account for the entire excess, give the
     # exact ratio instead. Converting both sides to float can erase the gap.
     if abs(power - Fraction(shown)) >= power - limit:
-        return str(power)
+        # Decimal's exact integer conversion and fixed-point formatting do
+        # not depend on the caller's decimal context or int-to-string limit.
+        text = format(numerator, "f")
+        return text if power.denominator == 1 else f"{text}/{denominator:f}"
     return format(shown, "g")
 
 

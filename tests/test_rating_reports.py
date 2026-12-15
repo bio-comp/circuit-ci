@@ -3,6 +3,7 @@
 import decimal
 import json
 import math
+import os
 import subprocess
 import sys
 from fractions import Fraction
@@ -206,3 +207,130 @@ def test_second_resistor_and_independent_capacitor_survive_missing_rating():
     assert second["message"].startswith("R2:")
     check_hard({**result, "findings": [second]}, Fraction(6**2, 2000), rating, "W")
     check_hard({**result, "findings": [cap]}, Fraction(9), 8, "V")
+
+
+@pytest.mark.parametrize("digit_limit", [640, 4300])
+@pytest.mark.parametrize("second", [5e-324, sys.float_info.min])
+@pytest.mark.parametrize("mode", ["v1", "v2", "paired"])
+@pytest.mark.parametrize("transport", ["api", "cci", "circuitci"])
+def test_exact_ratio_survives_integer_conversion_limit(
+    digit_limit, second, mode, transport, tmp_path
+):
+    rating = 1.4257425742574255
+    paired = mode == "paired"
+    raw = divider("v1" if mode == "v1" else "v2", 12, 200 if paired else 101, second, rating, 11)
+    del raw["components"]["R2"]["max_power_watts"]
+    initial = state_identity(validate_state(raw))
+    src = tmp_path / "state.json"
+    src.write_text(json.dumps(raw))
+    input_bytes = src.read_bytes()
+    plan_path = tmp_path / "plan.json"
+    if paired:
+        plan_path.write_text(json.dumps(plan_for(initial, 101)))
+        plan_bytes = plan_path.read_bytes()
+    raw["components"]["R1"]["value"] = 101
+    expected_identity = state_identity(validate_state(raw))
+    # Nodal voltage division, independent of the production I**2 R calculation.
+    bottom = Fraction(str(second))
+    tap = Fraction(12) * bottom / (101 + bottom)
+    power = (12 - tap) ** 2 / 101
+    assert power > Fraction(str(rating))
+    assert [
+        len(decimal.Decimal(n).as_tuple().digits) for n in (power.numerator, power.denominator)
+    ] == [651, 651]
+    # Only child interpreters receive the setting. The API child also supplies a
+    # hostile decimal context and checks both settings after delivering a report.
+    env = {**os.environ, "PYTHONINTMAXSTRDIGITS": str(digit_limit)}
+    parent_limit = sys.get_int_max_str_digits()
+    parent_context = repr(decimal.getcontext())
+    if transport == "api":
+        script = """
+import decimal, json, sys
+from pathlib import Path
+from circuit_ci.core.identity import state_identity
+from circuit_ci.core.schemas import ChangePlanV1, validate_state
+from circuit_ci.packs.psu.pack import lint, verify_change
+limit = int(sys.argv[1])
+assert sys.get_int_max_str_digits() == limit
+state = validate_state(json.loads(Path(sys.argv[2]).read_text()))
+original = state.model_dump(mode='json')
+identity = state_identity(state)
+with decimal.localcontext() as context:
+    context.prec = 1
+    context.Emin = context.Emax = 0
+    for signal in context.traps:
+        context.traps[signal] = True
+    snapshot = repr(context)
+    if len(sys.argv) == 4:
+        plan = ChangePlanV1.model_validate_json(Path(sys.argv[3]).read_text())
+        report = verify_change(state, plan)
+        result = {key: {'result': getattr(report, key).result.model_dump(mode='json')}
+                  for key in ('before', 'after')}
+    else:
+        result = lint(state).model_dump(mode='json')
+    assert decimal.getcontext() is context and repr(context) == snapshot
+    assert sys.get_int_max_str_digits() == limit
+assert state_identity(state) == identity and state.model_dump(mode='json') == original
+print(json.dumps(result))
+"""
+        args = [sys.executable, "-B", "-c", script, str(digit_limit), str(src)]
+        if paired:
+            args.append(str(plan_path))
+    else:
+        dst = tmp_path / "report.json"
+        args = [
+            str(Path(sys.executable).with_name(transport)),
+            str(src),
+            "--pack",
+            "psu",
+            "--out",
+            str(dst),
+        ]
+        if paired:
+            args.extend(["--plan", str(plan_path)])
+    run = subprocess.run(args, capture_output=True, env=env)
+    assert run.returncode == 0, run.stderr.decode(errors="replace")
+    assert not run.stderr
+    assert sys.get_int_max_str_digits() == parent_limit
+    assert repr(decimal.getcontext()) == parent_context
+    assert src.read_bytes() == input_bytes
+    if paired:
+        assert plan_path.read_bytes() == plan_bytes
+    result = json.loads(run.stdout if transport == "api" else dst.read_bytes())
+    if paired:
+        before = result["before"]["result"]
+        assert before["status"] == "HARD_FAIL"
+        assert before["audit"]["state_version"] == initial
+        assert [f["rule_id"] for f in before["findings"]] == [
+            "PSU_RESISTOR_WATTAGE_UNKNOWN",
+            "PSU_RATING_CAP_VOLTAGE",
+        ]
+        result = result["after"]["result"]
+    assert result["status"] == "HARD_FAIL"
+    assert result["audit"]["state_version"] == expected_identity
+    findings = result["findings"]
+    assert [(f["rule_id"], f["severity"]) for f in findings] == [
+        ("PSU_RATING_RESISTOR_WATTAGE", "HARD"),
+        ("PSU_RESISTOR_WATTAGE_UNKNOWN", "MISSING_DATA"),
+        ("PSU_RATING_CAP_VOLTAGE", "HARD"),
+    ]
+    message = findings[0]["message"]
+    left, right = message.split(" W > supplied rating ")
+    numerator, denominator = left.split()[-1].split("/")
+    # Decimal parses the components independently of restricted int(str).
+    shown = Fraction(int(decimal.Decimal(numerator)), int(decimal.Decimal(denominator)))
+    assert shown == power
+    assert right == f"{rating} W"
+    assert shown > Fraction(str(rating))
+    assert findings[2]["message"] == "COUT supplied steady DC voltage 12 V > supplied rating 11 V"
+
+
+def test_exact_integer_fallback_keeps_integer_spelling():
+    volts = 222222
+    power = Fraction(volts, 2) ** 2
+    rating = math.nextafter(float(power), 0)
+    raw = divider("v2", volts, 1, 1, rating, volts)
+    raw["components"]["R2"]["max_power_watts"] = 2 * float(power)
+    result = lint(validate_state(raw)).model_dump(mode="json")
+    check_hard(result, power, rating, "W")
+    assert result["findings"][0]["message"].split(" W >")[0].split()[-1] == str(power.numerator)

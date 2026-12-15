@@ -41,8 +41,10 @@ keeps the nominal rating digits and may show an exact fraction in watts
 when rounding would obscure the comparison. For example, a 12 V source
 across an ideal unloaded 100 Ω and 1002 Ω pair can yield
 `3600/303601 W > supplied rating 0.01185766845300246 W` for R1.
-The fraction describes the nominal calculation. It conveys no measured
-precision. See the [calculation contract](01_architecture.md).
+The fraction is lossless even under a supported non-default CPython
+integer-string conversion limit; the reporter does not modify that limit.
+It describes the nominal calculation and conveys no measured precision
+or physical design approval. See the [calculation contract](01_architecture.md).
 
 ### Output-file contract
 
