@@ -1,0 +1,5 @@
+edit_version: v1
+base_state_version: sha256:v2:61e2b6c79a12a5a75861c910221df44dadffeeca158abf7f30c23ea66b9cfce1
+source: synthetic value change
+edits:
+  - {action: SET_VALUE, target_part_id: R1, new_value: 1000}

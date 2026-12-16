@@ -1,13 +1,27 @@
 from __future__ import annotations
 
-from decimal import Decimal, localcontext
+from decimal import MAX_EMAX, MIN_EMIN, ROUND_HALF_EVEN, Context, Decimal
 from fractions import Fraction
 from math import isfinite
 
+from ...core.changes import apply_plan
 from ...core.engine import PackMeta, RuleCheck, build_pack_result, missing
-from ...core.schemas import CircuitState, Finding, LinterResult, ProposedChange, Severity
+from ...core.schemas import (
+    ChangePlanV1,
+    ChangeReport,
+    ChangeSnapshot,
+    CircuitState,
+    CircuitStateV2,
+    Finding,
+    LinterResult,
+    ProposedChange,
+    Severity,
+    State,
+    validate_state,
+)
 
 PACK = PackMeta(pack_id="electronics_psu", version="0.0.2")
+PACK_V2 = PackMeta(pack_id="electronics_psu", version="0.0.3")
 
 
 def _positive(value: float | str | None) -> float | None:
@@ -20,20 +34,76 @@ def _positive(value: float | str | None) -> float | None:
     return number if isfinite(number) and number > 0 else None
 
 
-def _watts_text(power: Fraction) -> str:
-    with localcontext() as context:
-        context.prec = 18
-        return format(Decimal(power.numerator) / Decimal(power.denominator), ".9g")
+def _nominal_text(value: float) -> str:
+    """Keep every digit of the nominal decimal, omitting only a trailing .0."""
+    return str(value).removesuffix(".0")
 
 
-def check_divider_resistor_dissipation(state: CircuitState) -> RuleCheck:
+def _watts_text(power: Fraction, limit: Fraction) -> str:
+    """Render an already established overload without hiding its direction."""
+    # Use a private context for the single rounding step. Callers can set
+    # traps, rounding and exponent limits even when precision is overridden.
+    context = Context(
+        prec=9, rounding=ROUND_HALF_EVEN, Emin=MIN_EMIN, Emax=MAX_EMAX, clamp=0, traps=[]
+    )
+    numerator, denominator = Decimal(power.numerator), Decimal(power.denominator)
+    shown = context.divide(numerator, denominator)
+    # If the display error could account for the entire excess, give the
+    # exact ratio instead. Converting both sides to float can erase the gap.
+    if abs(power - Fraction(shown)) >= power - limit:
+        # Decimal's exact integer conversion and fixed-point formatting do
+        # not depend on the caller's decimal context or int-to-string limit.
+        text = format(numerator, "f")
+        return text if power.denominator == 1 else f"{text}/{denominator:f}"
+    return format(shown, "g")
+
+
+def _part_nets(state: CircuitStateV2, part_id: str) -> set[str]:
+    return {
+        net
+        for net, terminals in state.connectivity.nets.items()
+        for terminal in terminals
+        if terminal.part_id == part_id
+    }
+
+
+def _wired_divider(state: CircuitStateV2) -> bool:
+    graph = state.connectivity
+    first, second = _part_nets(state, "R1"), _part_nets(state, "R2")
+    if len(first) != 2 or len(second) != 2:
+        return False
+    if graph.vin_net not in first or graph.return_net not in second:
+        return False
+    tap = first & second
+    if len(tap) != 1 or tap & {graph.vin_net, graph.return_net}:
+        return False
+    terminals = graph.nets[next(iter(tap))]
+    return len(terminals) == 2 and {terminal.part_id for terminal in terminals} == {"R1", "R2"}
+
+
+def check_divider_resistor_dissipation(state: State) -> RuleCheck:
     """Compare nominal ideal-series DC power with supplied applicable ratings."""
     evidence = state.rule_evidence.divider
-    if evidence is None or state.netlist_graph:
+    topology_paths = (
+        [
+            "connectivity.nets",
+            "connectivity.vin_net",
+            "connectivity.return_net",
+            "connectivity.source",
+        ]
+        if isinstance(state, CircuitStateV2)
+        else []
+    )
+    if (
+        evidence is None
+        or (isinstance(state, CircuitState) and state.netlist_graph)
+        or (isinstance(state, CircuitStateV2) and not _wired_divider(state))
+    ):
         return missing(
             "PSU_DIVIDER_TOPOLOGY_UNKNOWN",
             "Require explicit ideal unloaded R1/R2 series topology across vin_v",
             "rule_evidence.divider",
+            *topology_paths,
         )
     vin = _positive(state.constraints.vin_v)
     if vin is None:
@@ -79,6 +149,7 @@ def check_divider_resistor_dissipation(state: CircuitState) -> RuleCheck:
             "components.R1.value",
             "components.R2.value",
             f"components.{part.part_id}.max_power_watts",
+            *topology_paths,
         ]
         if rating is None:
             complete = False
@@ -89,14 +160,14 @@ def check_divider_resistor_dissipation(state: CircuitState) -> RuleCheck:
                     *facts,
                 ).findings
             )
-        elif power > Fraction(str(rating)):
+        elif power > (limit := Fraction(str(rating))):
             findings.append(
                 Finding(
                     rule_id="PSU_RATING_RESISTOR_WATTAGE",
                     severity=Severity.HARD,
                     message=(
                         f"{part.part_id}: calculated nominal ideal DC power "
-                        f"{_watts_text(power)} W > supplied rating {rating:g} W"
+                        f"{_watts_text(power, limit)} W > supplied rating {_nominal_text(rating)} W"
                     ),
                     facts_used=facts,
                 )
@@ -104,7 +175,7 @@ def check_divider_resistor_dissipation(state: CircuitState) -> RuleCheck:
     return RuleCheck(complete, tuple(findings))
 
 
-def check_cap_voltage_rating(state: CircuitState) -> RuleCheck:
+def check_cap_voltage_rating(state: State) -> RuleCheck:
     evidence = state.rule_evidence.output_cap
     if evidence is None:
         return missing(
@@ -125,6 +196,31 @@ def check_cap_voltage_rating(state: CircuitState) -> RuleCheck:
         "rule_evidence.output_cap.source",
         "components.COUT.max_voltage",
     ]
+    rail_check = RuleCheck(True)
+    if isinstance(state, CircuitStateV2):
+        graph = state.connectivity
+        facts.extend(
+            [
+                "connectivity.nets",
+                "connectivity.vin_net",
+                "connectivity.return_net",
+                "connectivity.source",
+                "constraints.vin_v",
+            ]
+        )
+        vin = _positive(state.constraints.vin_v)
+        on_fixed_rails = _part_nets(state, "COUT") == {graph.vin_net, graph.return_net}
+        if not on_fixed_rails or vin is None or evidence.dc_voltage_v != vin:
+            rail_check = missing(
+                "PSU_CAP_RAIL_EVIDENCE_UNKNOWN",
+                "Require COUT on fixed supply/return with consistent sourced DC magnitude",
+                *facts,
+            )
+            # A missing supply specification blocks approval but does not
+            # contradict direct voltage evidence on confirmed fixed rails.
+            # Explicitly inconsistent supply or uncertain wiring is different.
+            if not on_fixed_rails or state.constraints.vin_v is not None or rating is None:
+                return rail_check
     if rating is None:
         return missing(
             "PSU_CAP_VRATING_UNKNOWN",
@@ -133,28 +229,40 @@ def check_cap_voltage_rating(state: CircuitState) -> RuleCheck:
         )
     if evidence.dc_voltage_v > rating:
         return RuleCheck(
-            True,
+            rail_check.complete,
             (
+                *rail_check.findings,
                 Finding(
                     rule_id="PSU_RATING_CAP_VOLTAGE",
                     severity=Severity.HARD,
                     message=(
-                        f"COUT supplied steady DC voltage {evidence.dc_voltage_v:g} V "
-                        f"> supplied rating {rating:g} V"
+                        f"COUT supplied steady DC voltage {_nominal_text(evidence.dc_voltage_v)} V "
+                        f"> supplied rating {_nominal_text(rating)} V"
                     ),
                     facts_used=facts,
                 ),
             ),
         )
-    return RuleCheck(True)
+    return rail_check
 
 
-def lint(state: CircuitState, plan: ProposedChange | None = None) -> LinterResult:
+def lint(state: State, plan: ProposedChange | None = None) -> LinterResult:
     if plan is not None:
         raise NotImplementedError("ProposedChange application is not supported")
-    state = CircuitState.model_validate(state)
+    state = validate_state(state)
     return build_pack_result(
         state,
-        PACK,
+        PACK_V2 if isinstance(state, CircuitStateV2) else PACK,
         (check_divider_resistor_dissipation(state), check_cap_voltage_rating(state)),
+    )
+
+
+def verify_change(state: CircuitStateV2, plan: ChangePlanV1) -> ChangeReport:
+    """Apply a complete typed plan, then independently evaluate each snapshot."""
+    before, after, request, edits = apply_plan(state, plan)
+    return ChangeReport(
+        request,
+        edits,
+        ChangeSnapshot(state=before, result=lint(before)),
+        ChangeSnapshot(state=after, result=lint(after)),
     )

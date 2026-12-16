@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
+import tempfile
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from math import isfinite
@@ -10,12 +13,30 @@ from typing import Optional
 
 import typer
 import yaml
+from pydantic import ValidationError
 from yaml.constructor import ConstructorError
+from yaml.error import Mark
 from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
+from yaml.scanner import Scanner, ScannerError
 
-from ..core.schemas import CircuitState, StateJsonInputError
+from ..core.changes import ChangePlanError
+from ..core.schemas import (
+    ChangePlanV1,
+    ChangeReport,
+    CircuitStateV2,
+    LinterResult,
+    State,
+    StateJsonInputError,
+    UnsupportedStateVersion,
+    load_json_data,
+    validate_state,
+)
+from ..core.schemas import (
+    CircuitState as CircuitState,
+)
 from ..packs.opamp.pack import lint as lint_opamp
 from ..packs.psu.pack import lint as lint_psu
+from ..packs.psu.pack import verify_change
 
 app = typer.Typer(add_completion=False, help="Circuit-CI (cci): CI/CD for circuits")
 
@@ -57,6 +78,37 @@ def _check_yaml_nodes(root: Node) -> None:
 
 class _StateLoader(yaml.SafeLoader):
     """Local safe-loader constructor registry for CircuitState ingress."""
+
+    def scan_flow_scalar_non_spaces(self, double: bool, start_mark: Mark) -> list[str]:
+        # PyYAML 6.0.4 calls chr(code) on a hex escape without a range check.
+        # Translate only the observed scanner-origin failures; exceptions from
+        # other scanner operations or callers must still propagate.
+        try:
+            chunks: list[str] = super().scan_flow_scalar_non_spaces(double, start_mark)
+        except (ValueError, OverflowError) as error:
+            trace = error.__traceback__
+            origin = trace.tb_next if trace is not None else None
+            expected = (
+                type(error) is ValueError and error.args == ("chr() arg not in range(0x110000)",)
+            ) or (
+                type(error) is OverflowError
+                and error.args == ("Python int too large to convert to C int",)
+            )
+            if (
+                not double
+                or not expected
+                or origin is None
+                or origin.tb_next is not None
+                or origin.tb_frame.f_code is not Scanner.scan_flow_scalar_non_spaces.__code__
+            ):
+                raise
+            raise ScannerError(
+                "while scanning a double-quoted scalar",
+                start_mark,
+                "Unicode escape is outside the supported code point range",
+                self.get_mark(),
+            ) from error
+        return chunks
 
 
 def _invalid_scalar(node: ScalarNode) -> ConstructorError:
@@ -154,17 +206,20 @@ _StateLoader.add_constructor("tag:yaml.org,2002:null", _construct_null)
 _StateLoader.add_constructor("tag:yaml.org,2002:timestamp", _construct_timestamp)
 
 
-def _load_state(path: Path) -> CircuitState:
+def _load_input(path: Path, param_hint: str) -> object:
     try:
         source = path.read_text(encoding="utf-8")
     except UnicodeDecodeError as error:
-        raise typer.BadParameter("input must be valid UTF-8", param_hint="state") from error
+        raise typer.BadParameter("input must be valid UTF-8", param_hint=param_hint) from error
+
+    except OSError as error:
+        raise typer.BadParameter("input must be a readable file", param_hint=param_hint) from error
 
     if path.suffix.lower() == ".json":
         try:
-            return CircuitState.model_validate_json(source)
+            return load_json_data(source)
         except StateJsonInputError as error:
-            raise typer.BadParameter(str(error), param_hint="state") from error
+            raise typer.BadParameter(str(error), param_hint=param_hint) from error
 
     try:
         loader = _StateLoader(source)
@@ -177,33 +232,120 @@ def _load_state(path: Path) -> CircuitState:
         finally:
             loader.dispose()
     except yaml.YAMLError as error:
-        raise typer.BadParameter(str(error), param_hint="state") from error
-    return CircuitState.model_validate(data)
+        raise typer.BadParameter(str(error), param_hint=param_hint) from error
+    return data
+
+
+def _load_state(path: Path) -> State:
+    return validate_state(_load_input(path, "state"))
+
+
+def _load_plan(path: Path) -> ChangePlanV1:
+    return ChangePlanV1.model_validate(_load_input(path, "plan"))
+
+
+def _check_output_destination(out: Path, inputs: tuple[Path, ...]) -> None:
+    """Reject input aliases and nonregular destinations without opening them."""
+    try:
+        destination = out.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(destination.st_mode):
+        raise typer.BadParameter("output must not be a symbolic link", param_hint="--out")
+    if not stat.S_ISREG(destination.st_mode):
+        raise typer.BadParameter("output must be a regular file", param_hint="--out")
+    for source in inputs:
+        if os.path.samestat(destination, source.stat()):
+            raise typer.BadParameter(
+                "output must be distinct from the state and plan inputs", param_hint="--out"
+            )
+
+
+def _write_report(out: str, text: str, inputs: tuple[Path, ...]) -> None:
+    """Stage a complete report beside its destination before replacing that entry."""
+    # Retain directory-only syntax until validation; Path would discard a
+    # terminal separator or dot component and could name a different entry.
+    parent, name = os.path.split(out)
+    if name in {"", ".", ".."}:
+        raise typer.BadParameter("output must name a regular file", param_hint="--out")
+    temporary: Path | None = None
+    try:
+        parent = parent or os.curdir
+        # Check the raw parent through the filesystem before resolution: an
+        # invalid intermediate component must not disappear through "..".
+        os.stat(parent)
+        # Resolve only the parent, following links before parent steps. tempfile
+        # otherwise applies lexical abspath, which can stage in the wrong directory.
+        destination = Path(os.path.realpath(parent, strict=True)) / name
+        _check_output_destination(destination, inputs)
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=destination.parent, prefix=".cci-", delete=False
+            ) as stream:
+                temporary = Path(stream.name)
+                stream.write(text)
+            # Recheck after the complete write; the caller must keep path bindings
+            # stable during the invocation. Never open an existing report for writing.
+            _check_output_destination(destination, inputs)
+            os.replace(temporary, destination)
+            temporary = None  # The staged entry has been consumed.
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+    except OSError as error:
+        typer.echo(f"Cannot write output {out}: {error}", err=True)
+        raise typer.Exit(1) from None
 
 
 @app.command()
 def lint(
-    state: Path = typer.Argument(..., exists=True, readable=True, help="CircuitState YAML or JSON"),
+    state: Path = typer.Argument(
+        ..., exists=True, readable=True, dir_okay=False, help="CircuitState YAML or JSON"
+    ),
     pack: str = typer.Option("psu", help="Pack: psu | opamp"),
-    out: Optional[Path] = typer.Option(None, help="Write JSON result to file"),
+    out: Optional[str] = typer.Option(
+        None, metavar="PATH", help="Write JSON result to a distinct file"
+    ),
+    plan: Optional[Path] = typer.Option(
+        None,
+        exists=True,
+        readable=True,
+        dir_okay=False,
+        help="Verify an ordered v1 change plan against v2 PSU state",
+    ),
 ) -> None:
     """Run deterministic lint checks."""
     st = _load_state(state)
-    if pack == "psu":
-        res = lint_psu(st)
-    elif pack == "opamp":
-        res = lint_opamp(st)
-    else:
+    res: LinterResult | ChangeReport
+    if pack not in ("psu", "opamp"):
         raise typer.BadParameter("pack must be one of: psu, opamp")
+    if plan is not None:
+        if pack != "psu" or not isinstance(st, CircuitStateV2):
+            raise typer.BadParameter("plans require v2 state and the PSU pack", param_hint="plan")
+        res = verify_change(st, _load_plan(plan))
+    elif pack == "psu":
+        res = lint_psu(st)
+    elif isinstance(st, CircuitStateV2):
+        raise typer.BadParameter("v2 state is supported only by the PSU pack", param_hint="state")
+    else:
+        res = lint_opamp(st)
 
     payload = json.loads(res.model_dump_json())
     text = json.dumps(payload, indent=2, sort_keys=True)
-    if out:
-        out.write_text(text)
+    if out is not None:
+        inputs = (state,) if plan is None else (state, plan)
+        _write_report(out, text, inputs)
         typer.echo(f"wrote {out}")
     else:
         typer.echo(text)
 
 
 def main() -> None:
-    app()
+    try:
+        app()
+    except ValidationError:
+        typer.echo("Invalid state or plan: schema validation failed", err=True)
+        raise SystemExit(1) from None
+    except (UnsupportedStateVersion, ChangePlanError) as error:
+        typer.echo(f"Invalid state or plan: {error}", err=True)
+        raise SystemExit(1) from None

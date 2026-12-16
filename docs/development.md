@@ -21,6 +21,21 @@ uv run --locked python scripts/check-docs-output.py
 uv build
 ```
 
+For the bounded v2 PSU change slice, the focused regression suite is:
+
+```bash
+uv run --locked pytest --randomly-seed=42 tests/test_connectivity.py tests/test_changes.py tests/test_change_cli.py tests/test_yaml_ingress.py tests/test_rating_reports.py
+uv run --locked cci docs/example_state_v2_psu.yaml --pack psu --plan docs/example_plan_v1_psu.yaml
+```
+
+These checks supplement, not replace, the complete gate. Keep the v1 example
+and replay contract unchanged. Compare independently specified canonical bytes,
+nominal exact-rational powers and both complete report bindings. Preserve
+independent direct capacitor hard findings alongside incomplete coverage,
+indexed validation of malformed typed edits, and lexical escape failures
+with unchanged output destinations, including negative controls for
+unrelated loader exceptions.
+
 The documentation build uses strict internal Markdown link and anchor
 validation. The output check verifies local file targets in generated HTML
 `href`, `src`, image/source `srcset`, link `imagesrcset`, and video `poster`

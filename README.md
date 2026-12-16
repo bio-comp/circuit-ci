@@ -12,34 +12,40 @@ mandatory checks in the selected experimental pack completed without findings,
 not that a circuit is safe or functional. See the
 [rule evidence contract](docs/01_architecture.md) and
 [rule safety issue #2](https://github.com/bio-comp/circuit-ci/issues/2).
-Both packs explicitly reject any non-None `ProposedChange`; edit application is **not supported**. See
+Both packs explicitly reject any non-None legacy `ProposedChange`. The bounded v2 PSU profile supports typed connectivity and atomic R1/R2 value and terminal edits via `verify_change` or `--plan`. See
 [contract issue #3](https://github.com/bio-comp/circuit-ci/issues/3).
 
 ## Implemented today
 
 - Strict v1 circuit-state ingress, bounded migration of versionless inputs,
   timezone-aware audit timestamps and a deterministic content identity
+- Opt-in v2 PSU state, validated pin/net connectivity and a separate content identity
+- Closed v1 change plans, explicit edit records and separately bound before/after evaluations
 - Experimental PSU and op-amp rule packs (not physically qualified)
 - Typer `cci` and `circuitci` CLI entry points
 - Four legacy examples plus deterministic conditional-rule regressions
 
-**Not implemented:** connectivity-aware analysis, architecture-feasibility
-qualification, applied edits, DigiKey/KiCad Happy integration, SPICE execution,
+**Not implemented:** general connectivity-aware analysis, architecture-feasibility
+qualification, arbitrary edit application, DigiKey/KiCad Happy integration, SPICE execution,
 measurement-plan generation/execution, physical measurement, production
 telemetry, or source-backed safety approval.
 
 **CLI warning:** a successful `cci` process exit is currently only a reporting
 success. In particular, a JSON `HARD_FAIL` verdict can return shell exit code
 **0**. A shell/CI caller must explicitly parse the JSON and apply its own
-policy; it must not use the current CLI as a fail-closed design gate. The
+policy (ordinary `status`, or `before.result.status` and `after.result.status` in a change report); it must not use the current CLI as a fail-closed design gate. The
 reporter/gate exit contract is owned by
 [issue #12](https://github.com/bio-comp/circuit-ci/issues/12).
+The optional `--out` destination must name a distinct file, not a
+directory-only spelling or final symbolic link; reports are staged in the
+filesystem-resolved parent directory and atomically replaced. Output
+failures return nonzero without a success receipt. See the [output-file contract](docs/02_cli.md#output-file-contract).
 Invalid or ambiguous YAML is rejected before rule evaluation; no result is
 written. Mapping keys must be unique strings and YAML merge keys are
 unsupported. See the [CLI YAML input contract](docs/02_cli.md#yaml-input-contract)
 for alias handling and rejected constructs. The input `version` is an opaque caller
 label; reports now expose a derived `audit.state_version` and separate
-`audit.caller_version`. See the [v1 identity contract](docs/01_architecture.md#state-ingress-and-content-identity-v1).
+`audit.caller_version`. See the [v1 identity contract](docs/01_architecture.md#state-ingress-and-content-identity-v1) and [v2 identity and edit contracts](docs/01_architecture.md#typed-connectivity-and-identity-v2).
 
 The original `staging` and `telemetry` files are placeholders.
 
@@ -54,6 +60,7 @@ uv sync --locked
 uv run --locked cci --help
 uv run --locked circuitci --help
 uv run --locked cci docs/example_state_psu.yaml --pack psu
+uv run --locked cci docs/example_state_v2_psu.yaml --pack psu --plan docs/example_plan_v1_psu.yaml
 uv run --locked ruff check .
 uv run --locked ruff format --check .
 uv run --locked mypy circuit_ci scripts/check-docs-output.py examples/build_cases/replay.py

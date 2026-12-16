@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from enum import Enum
@@ -13,9 +14,12 @@ from pydantic import (
     BaseModel,
     BeforeValidator,
     ConfigDict,
+    Discriminator,
     Field,
+    Tag,
     ValidationInfo,
     field_validator,
+    model_validator,
 )
 
 
@@ -109,6 +113,24 @@ def _reject_json_constant(value: str) -> object:
     raise ValueError(f"non-finite JSON constant: {value}")
 
 
+def load_json_data(json_data: str | bytes | bytearray) -> object:
+    """Decode JSON without silently losing duplicate keys or numeric evidence."""
+    try:
+        raw = json_data if isinstance(json_data, str) else json_data.decode("utf-8")
+        return json.loads(
+            raw,
+            object_pairs_hook=_unique_json_mapping,
+            parse_float=_finite_number,
+            parse_constant=_reject_json_constant,
+        )
+    except ValueError as error:
+        raise StateJsonInputError(str(error)) from error
+
+
+class UnsupportedStateVersion(ValueError):
+    """The requested state schema is not supported."""
+
+
 def _require_closed_validation(
     strict: bool | None,
     extra: Literal["allow", "ignore", "forbid"] | None,
@@ -119,6 +141,15 @@ def _require_closed_validation(
 
 
 Utf8Text = Annotated[str, AfterValidator(_utf8_text)]
+
+
+def _nonblank(value: str) -> str:
+    if not value.strip():
+        raise ValueError("expected nonblank text")
+    return value
+
+
+NonblankText = Annotated[Utf8Text, AfterValidator(_nonblank)]
 Quantity = Annotated[float, BeforeValidator(_finite_number)]
 Magnitude = Annotated[Quantity, Field(ge=0)]
 UtcTimestamp = Annotated[datetime, BeforeValidator(_utc_timestamp)]
@@ -174,18 +205,7 @@ class StrictStateModel(BaseModel):
         by_name: bool | None = None,
     ) -> Self:
         _require_closed_validation(strict, extra)
-        # Native Pydantic JSON decoding accepts duplicate keys last-wins.
-        # Preserve the closed ingress contract before model validation.
-        try:
-            raw = json_data if isinstance(json_data, str) else json_data.decode("utf-8")
-            data: object = json.loads(
-                raw,
-                object_pairs_hook=_unique_json_mapping,
-                parse_float=_finite_number,
-                parse_constant=_reject_json_constant,
-            )
-        except ValueError as error:
-            raise StateJsonInputError(str(error)) from error
+        data = load_json_data(json_data)
         return cls.model_validate(data, context=context, by_alias=by_alias, by_name=by_name)
 
     @classmethod
@@ -289,6 +309,134 @@ class CircuitState(StrictStateModel):
     rule_evidence: RuleEvidence = Field(default_factory=RuleEvidence)
 
 
+class Terminal(StrictStateModel):
+    part_id: NonblankText
+    pin: Literal["1", "2"]
+
+
+class Connectivity(StrictStateModel):
+    source: NonblankText
+    vin_net: NonblankText
+    return_net: NonblankText
+    nets: dict[NonblankText, list[Terminal]]
+
+    @model_validator(mode="after")
+    def validate_nets(self) -> Self:
+        if self.vin_net == self.return_net:
+            raise ValueError("supply and return must be distinct nets")
+        if self.vin_net not in self.nets or self.return_net not in self.nets:
+            raise ValueError("supply and return must refer to declared nets")
+        seen: set[tuple[str, str]] = set()
+        for terminals in self.nets.values():
+            for terminal in terminals:
+                endpoint = (terminal.part_id, terminal.pin)
+                if endpoint in seen:
+                    raise ValueError("a terminal may be assigned only once")
+                seen.add(endpoint)
+        return self
+
+
+class CircuitStateV2(StrictStateModel):
+    """Opt-in PSU profile; missing terminal assignments are incomplete evidence."""
+
+    schema_version: Literal["v2"]
+    design_intent: Utf8Text
+    generated_at: UtcTimestamp = Field(default_factory=_utc_now)
+    version: Utf8Text
+    constraints: CircuitConstraints = Field(default_factory=CircuitConstraints)
+    components: dict[NonblankText, ComponentFact] = Field(default_factory=dict)
+    connectivity: Connectivity
+    missing_prerequisites: list[Utf8Text] = Field(default_factory=list)
+    rule_evidence: RuleEvidence = Field(default_factory=RuleEvidence)
+
+    @model_validator(mode="after")
+    def validate_profile(self) -> Self:
+        for key, part in self.components.items():
+            if key != part.part_id:
+                raise ValueError("component key must exactly match part_id")
+            if part.kind not in ("resistor", "capacitor"):
+                raise ValueError("v2 supports only resistor and capacitor facts")
+        for terminals in self.connectivity.nets.values():
+            for terminal in terminals:
+                if terminal.part_id not in self.components:
+                    raise ValueError("terminal must refer to a declared component")
+        if self.rule_evidence.opamps:
+            raise ValueError("v2 PSU profile does not support op-amp declarations")
+        return self
+
+
+State = CircuitState | CircuitStateV2
+
+
+def validate_state(data: object) -> State:
+    """Dispatch explicitly; omission is the v1 migration, never a v2 fallback."""
+    if isinstance(data, CircuitStateV2):
+        return CircuitStateV2.model_validate(data)
+    if isinstance(data, CircuitState):
+        return CircuitState.model_validate(data)
+    if isinstance(data, dict):
+        version = data.get("schema_version", "v1")
+        if type(version) is not str or version not in ("v1", "v2"):
+            raise UnsupportedStateVersion("unsupported state schema_version")
+        if version == "v2":
+            return CircuitStateV2.model_validate(data)
+    return CircuitState.model_validate(data)
+
+
+class SetValueEdit(StrictStateModel):
+    action: Literal["SET_VALUE"]
+    target_part_id: Literal["R1", "R2"]
+    new_value: Annotated[Quantity, Field(gt=0)]
+
+
+class RewireEdit(StrictStateModel):
+    action: Literal["REWIRE"]
+    target_part_id: Literal["R1", "R2"]
+    pin: Literal["1", "2"]
+    from_net: NonblankText
+    to_net: NonblankText
+
+
+def _plan_action(value: object) -> str | None:
+    # Strict from_attributes=False rejects a model at the field-based
+    # discriminator in the locked runtime. Select only the known typed
+    # variants or raw dictionaries, then let their closed schemas revalidate.
+    if isinstance(value, dict):
+        action = value.get("action")
+    elif isinstance(value, (SetValueEdit, RewireEdit)):
+        action = getattr(value, "action", None)
+    else:
+        return None
+    return action if type(action) is str else None
+
+
+PlanEdit = Annotated[
+    Annotated[SetValueEdit, Tag("SET_VALUE")] | Annotated[RewireEdit, Tag("REWIRE")],
+    Discriminator(_plan_action),
+]
+
+
+class ChangePlanV1(StrictStateModel):
+    edit_version: Literal["v1"]
+    base_state_version: str = Field(pattern=r"^sha256:v2:[0-9a-f]{64}$")
+    source: NonblankText
+    edits: list[PlanEdit] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def unique_targets(self) -> Self:
+        seen: set[tuple[str, str, str | None]] = set()
+        for edit in self.edits:
+            key = (
+                edit.target_part_id,
+                edit.action,
+                edit.pin if isinstance(edit, RewireEdit) else None,
+            )
+            if key in seen:
+                raise ValueError("repeated write to the same value or terminal")
+            seen.add(key)
+        return self
+
+
 class CircuitEdit(BaseModel):
     action: Literal["SET_VALUE", "SWAP_PART", "ADD_PART", "REWIRE"]
     target_part_id: str
@@ -317,7 +465,7 @@ class AuditPacket(BaseModel):
         revalidate_instances="always",
     )
 
-    state_version: str = Field(pattern=r"^sha256:v1:[0-9a-f]{64}$")
+    state_version: str = Field(pattern=r"^sha256:v[12]:[0-9a-f]{64}$")
     caller_version: Utf8Text
     pack_id: str
     pack_version: str
@@ -328,6 +476,101 @@ class LinterResult(BaseModel):
     status: Status
     findings: List[Finding] = Field(default_factory=list)
     audit: AuditPacket
+
+
+class AppliedSetValue(StrictStateModel):
+    action: Literal["SET_VALUE"] = "SET_VALUE"
+    target_part_id: Literal["R1", "R2"]
+    old_value: float | Utf8Text
+    new_value: Annotated[Quantity, Field(gt=0)]
+    outcome: Literal["CHANGED", "NO_OP"]
+
+
+class AppliedRewire(StrictStateModel):
+    action: Literal["REWIRE"] = "REWIRE"
+    target_part_id: Literal["R1", "R2"]
+    pin: Literal["1", "2"]
+    old_net: NonblankText
+    new_net: NonblankText
+    outcome: Literal["CHANGED", "NO_OP"]
+
+
+def _applied_action(value: object) -> str | None:
+    if isinstance(value, dict):
+        action = value.get("action")
+    elif isinstance(value, (AppliedSetValue, AppliedRewire)):
+        action = value.action
+    else:
+        return None
+    return action if type(action) is str else None
+
+
+AppliedEdit = Annotated[
+    Annotated[AppliedSetValue, Tag("SET_VALUE")] | Annotated[AppliedRewire, Tag("REWIRE")],
+    Discriminator(_applied_action),
+]
+
+
+class ChangeSnapshot(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    state: CircuitStateV2
+    result: LinterResult
+
+
+class _ChangeReportPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    report_version: Literal["v1"] = "v1"
+    plan: ChangePlanV1
+    edits: list[AppliedEdit]
+    before: ChangeSnapshot
+    after: ChangeSnapshot
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class ChangeReport:
+    """Capture a typed paired report as immutable UTF-8 JSON.
+
+    Each accessor returns a fresh decoded copy. The serialized report is
+    content-bound evidence, not an authenticated statement.
+    """
+
+    _encoded: bytes
+
+    def __init__(
+        self,
+        plan: ChangePlanV1,
+        edits: list[AppliedEdit],
+        before: ChangeSnapshot,
+        after: ChangeSnapshot,
+    ) -> None:
+        payload = _ChangeReportPayload(plan=plan, edits=edits, before=before, after=after)
+        object.__setattr__(self, "_encoded", payload.model_dump_json().encode("utf-8"))
+
+    def _decode(self) -> _ChangeReportPayload:
+        return _ChangeReportPayload.model_validate_json(self._encoded)
+
+    @property
+    def report_version(self) -> Literal["v1"]:
+        return self._decode().report_version
+
+    @property
+    def plan(self) -> ChangePlanV1:
+        return self._decode().plan
+
+    @property
+    def edits(self) -> list[AppliedEdit]:
+        return self._decode().edits
+
+    @property
+    def before(self) -> ChangeSnapshot:
+        return self._decode().before
+
+    @property
+    def after(self) -> ChangeSnapshot:
+        return self._decode().after
+
+    def model_dump_json(self) -> str:
+        return self._encoded.decode("utf-8")
 
 
 class MeasurementStep(BaseModel):

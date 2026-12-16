@@ -320,7 +320,10 @@ def test_unexpected_scalar_constructor_failure_propagates(
         (cli_module, "_check_yaml_nodes", IndexError("internal node check bug")),
         (cli_module.CircuitState, "model_validate", yaml.YAMLError("internal model bug")),
         (cli_module, "lint_psu", ValueError("internal rule bug")),
-        (Path, "write_text", ValueError("internal persistence bug")),
+        # The reporter no longer opens the destination with Path.write_text.
+        # Inject the same unexpected ValueError at the actual persistence
+        # boundary, after staging, and retain the exact exception oracle.
+        (cli_module.os, "replace", ValueError("internal persistence bug")),
     ],
 )
 def test_unexpected_non_scalar_failure_propagates(
@@ -338,6 +341,8 @@ def test_unexpected_non_scalar_failure_propagates(
     assert result.exit_code == 1
     assert result.stdout == ""
     assert not (tmp_path / "result.json").exists()
+    assert path.read_bytes() == PSU.encode()
+    assert set(tmp_path.iterdir()) == {path}
 
 
 @pytest.mark.parametrize("document", [PSU.encode(), MALFORMED_BYTES[0], MALFORMED_BYTES[2]])
@@ -685,3 +690,56 @@ def test_null_constructor_cli_boundary(tmp_path: Path, lexeme: str, expected_exi
         report = json.loads(result.stdout)
         assert report["status"] == "AUTO_PASS"
         assert report["audit"]["state_version"] == NULL_PSU_ID
+
+
+@pytest.mark.parametrize("escape", [r'"\U00110000"', r'"\UFFFFFFFF"'])
+def test_r1_scanner_failure_disposes_local_loader(tmp_path, monkeypatch, escape):
+    path = tmp_path / "state.yaml"
+    path.write_text(PSU.replace("version: test", "version: " + escape), encoding="utf-8")
+    disposed = []
+    original = yaml.SafeLoader.dispose
+
+    def dispose(loader):
+        disposed.append(loader)
+        original(loader)
+
+    monkeypatch.setattr(yaml.SafeLoader, "dispose", dispose)
+    result = runner.invoke(app, [str(path)])
+    assert len(disposed) == 1
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    # Unadapted upstream loader is not changed.
+    with pytest.raises((ValueError, OverflowError)):
+        yaml.safe_load(escape)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ValueError("chr() arg not in range(0x110000)"),
+        OverflowError("Python int too large to convert to C int"),
+        ValueError("unrelated scanner bug"),
+    ],
+)
+def test_r1_unrelated_scanner_errors_propagate(tmp_path, monkeypatch, error):
+    path = tmp_path / "state.yaml"
+    path.write_text(PSU.replace("version: test", 'version: "test"'), encoding="utf-8")
+
+    original_prefix = yaml.SafeLoader.prefix
+    injected = []
+
+    def fail(loader, length=1):
+        value = original_prefix(loader, length)
+        # Inject inside scan_flow_scalar_non_spaces, not during initial
+        # document setup or at an unrelated scanner entry point.
+        if value == "test":
+            injected.append(value)
+            raise error
+        return value
+
+    monkeypatch.setattr(yaml.SafeLoader, "prefix", fail)
+    result = runner.invoke(app, [str(path)])
+    assert injected == ["test"]
+    assert result.exception is error
+    assert result.exit_code == 1
+    assert result.stdout == ""
