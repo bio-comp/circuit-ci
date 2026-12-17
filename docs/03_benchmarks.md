@@ -146,9 +146,12 @@ code is 0 for agreement on all cases, 1
 for any unexpected verdict, or 2 if the reporter or its output cannot be used.
 Main revision `bb15beaaadab615c026784e2f67c9aa01ca53755` returned `AUTO_PASS`
 and shell exit 0 on all 19. This was a historical rule defect, corrected by Issue #2.
-Current main requires MISSING_DATA; reporter exit 0 means execution succeeded, not
-electrical approval. Issue #12 owns future process-level gate semantics. These projections contain no electrical netlist,
-power measurement, genuine network telemetry or captured DIMM data.
+The current pack requires MISSING_DATA for all 19. The replay retains the
+default reporter contract: exit 0 means completed reporting, not electrical
+approval. Explicit `--gate` instead returns 3 for these incomplete cases.
+Issue #12 owns the reporter/gate contract and separate #12B follow-up. These
+projections contain no electrical netlist, power measurement, genuine network
+telemetry or captured DIMM data.
 
 See issues [#23](https://github.com/bio-comp/circuit-ci/issues/23) and
 [#6](https://github.com/bio-comp/circuit-ci/issues/6) for engineering acceptance.

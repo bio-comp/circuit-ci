@@ -27,6 +27,7 @@ from ..core.schemas import (
     LinterResult,
     State,
     StateJsonInputError,
+    Status,
     UnsupportedStateVersion,
     load_json_data,
     validate_state,
@@ -297,6 +298,11 @@ def _write_report(out: str, text: str, inputs: tuple[Path, ...]) -> None:
         raise typer.Exit(1) from None
 
 
+def _gate_exit_code(status: object) -> int:
+    """Only a typed, supported AUTO_PASS is acceptable to the CLI gate."""
+    return 0 if status is Status.AUTO_PASS else 3
+
+
 @app.command()
 def lint(
     state: Path = typer.Argument(
@@ -312,6 +318,9 @@ def lint(
         readable=True,
         dir_okay=False,
         help="Verify an ordered v1 change plan against v2 PSU state",
+    ),
+    gate: bool = typer.Option(
+        False, "--gate", help="Fail closed unless the delivered verdict is AUTO_PASS"
     ),
 ) -> None:
     """Run deterministic lint checks."""
@@ -338,6 +347,9 @@ def lint(
         typer.echo(f"wrote {out}")
     else:
         typer.echo(text)
+    if gate:
+        verdict = res.after.result.status if isinstance(res, ChangeReport) else res.status
+        raise typer.Exit(code=_gate_exit_code(verdict))
 
 
 def main() -> None:

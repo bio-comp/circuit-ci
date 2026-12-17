@@ -1,4 +1,4 @@
-# CLI — current reporter behavior and limits
+# CLI — reporter and explicit engineering gate
 
 The implemented command is the single root-level Typer invocation, available
 as both `cci` and `circuitci`. A named `lint` subcommand is **not** currently
@@ -31,8 +31,10 @@ R1 from 100 to 1000 ohms and produces AUTO_PASS before, HARD_FAIL after.
 A supported rewire invalidates the divider declaration; the after result
 can be MISSING_DATA. See the [plan contract](01_architecture.md#atomic-change-plans-and-paired-reports).
 Plans on v1 states or the op-amp pack are unsupported; legacy ProposedChange
-parameters are never translated. Validly evaluated paired reports also exit 0,
-including hard and missing-data findings. No gate mode or new subcommand exists.
+parameters are never translated. By default, validly evaluated paired reports
+exit 0 even with nonpassing findings. The explicit `--gate` option instead
+selects the after-state verdict for exit policy; a genuine repair can pass
+and an unchanged state follows its resulting engineering verdict.
 
 ### V1 op-amp decoupling references
 
@@ -47,8 +49,9 @@ stored ID and remove any competing key. A padded reference to an otherwise
 unique canonical capacitor remains valid. The op-amp pack (version 0.0.3)
 reports OPAMP_DECOUPLING_UNKNOWN and incomplete mandatory coverage for
 unresolved references; independent HARD findings still take precedence.
-This is a successfully reported non-passing verdict (exit 0), not a new
-input-validation or gate policy. The validated-state digest is unchanged.
+Without `--gate`, this is a successfully reported non-passing verdict (exit 0).
+With `--gate`, the same delivered result exits 3; neither mode changes input
+validation or electrical rules. The validated-state digest is unchanged.
 See the [op-amp rule contract](01_architecture.md#op-amp-pack).
 
 ### PSU rating messages
@@ -191,17 +194,56 @@ and [v2 projection](01_architecture.md#typed-connectivity-and-identity-v2)
 for numeric, timestamp, mapping and sequence semantics.
 
 
-**Critical process-exit limitation:** The current implementation can emit
-`{"status": "HARD_FAIL", ...}` while the process exits **0**. This makes
-`cci` a *JSON reporter*, not a safe shell/CI policy gate: `set -e` and
-a passing command exit status do not mean the design passed. Consumers must
-parse and evaluate the JSON verdict themselves, including the applicable
-nested result in a paired report. The illustrative YAML above
-returns MISSING_DATA because it supplies no scoped rule evidence. See the
-[rule evidence contract](01_architecture.md); statuses are not design-qualified. The future reporter-vs-gate semantics
-and fail-closed exit contract belong to
-[issue #12](https://github.com/bio-comp/circuit-ci/issues/12);
-the current documentation does not change CLI exit-code behavior.
+### Process-exit modes
+
+Default reporting retains the established successful
+report-delivery exit 0 regardless of engineering verdict. Explicit `--gate`
+returns exit 0 only for the typed `AUTO_PASS` verdict, and exit 3 for
+`HARD_FAIL`, `MISSING_DATA`, `CONFLICT_REQUIRES_REVIEW` or
+`MARGINAL_REVIEW`. Missing, unknown, non-enum or unsupported statuses also
+fail closed (3). For ordinary reports select `status`; for paired reports
+select `after.result.status` even if `before.result.status` was different.
+Neither `--gate` nor a pass claims design safety or physical validation.
+
+| Outcome | Default reporter | Explicit `--gate` |
+| --- | ---: | ---: |
+| Valid, delivered `AUTO_PASS` | 0 | 0 |
+| Valid, delivered `HARD_FAIL` | 0 | 3 |
+| Valid, delivered `MISSING_DATA` | 0 | 3 |
+| Valid, delivered `CONFLICT_REQUIRES_REVIEW` | 0 | 3 |
+| Valid, delivered `MARGINAL_REVIEW` | 0 | 3 |
+| Schema, version, plan or controlled execution failure | 1 | 1 |
+| Usage, lexical input or unsupported combination | 2 | 2 |
+| Invalid `--out` destination (usage) | 2 | 2 |
+| Report delivery/write/replacement failure | 1 | 1 |
+
+The gate evaluates the typed engineering result, not rounded numbers,
+rendered messages, finding order or whether edits changed values. Report
+delivery is completed **before** gate exit 3 is returned; a delivery failure
+retains its original exit 1/2 and cannot claim a gate result. In stdout mode,
+JSON is still emitted to stdout; diagnostics remain on stderr. In `--out`
+mode, the existing post-write receipt is preserved, even for a delivered
+nonpassing gate result. Consumers must check the actual process status of
+**this invocation**, not only whether a report path already exists, its
+modification time, or its previously computed digest: a delivery failure can
+leave a previous AUTO_PASS report intact.
+
+For reliable shell consumption, use a fresh report path per invocation and
+capture the command exit directly, before other shell commands overwrite `$?`:
+
+```bash
+uv run --locked cci docs/example_state_v2_psu.yaml --pack psu --plan docs/example_plan_v1_psu.yaml --gate --out gate-run-001.json
+```
+
+The example intentionally reports an after-state HARD_FAIL (exit 3), so under
+`set -e` subsequent commands do not execute. For conditional handling in
+Bash, use `if uv run --locked cci ... --gate --out "$run_report"; then ... else
+  code=$?; ... fi`; the immediate branch captures the gated process status.
+Choose a unique `$run_report` for each run; do not reuse an old report as proof
+of fresh acceptance. `--help` is independent of rule evaluation and exits 0.
+The illustrative v1 YAML without scoped evidence returns MISSING_DATA.
+See the [rule evidence contract](01_architecture.md) and
+[issue #12](https://github.com/bio-comp/circuit-ci/issues/12).
 
 Planned, not implemented: `cci lint`, `cci verify`, and `cci report`.
 Applying legacy `ProposedChange`, arbitrary edits, running SPICE, and creating a measurement plan
