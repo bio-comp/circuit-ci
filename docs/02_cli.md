@@ -227,7 +227,10 @@ execution failure (exit 1), never a completed reporter or gate verdict. Bytes
 that were already written cannot be retracted; partial output is invalid and
 must not be parsed or treated as a fresh engineering report after failure.
 A failed stdout stream is redirected to a sink only after its I/O failure so
-interpreter-shutdown flushing cannot override exit 1. In `--out` mode, the
+interpreter-shutdown flushing cannot override exit 1. If recovery itself fails,
+the CLI terminates with exit 1 without another shutdown flush. A failed stdout
+receipt after atomic file replacement also exits 1; the committed file remains.
+In `--out` mode, the
 existing post-write receipt is preserved, even for a delivered
 nonpassing gate result. Consumers must check the actual process status of
 **this invocation**, not only whether a report path already exists, its

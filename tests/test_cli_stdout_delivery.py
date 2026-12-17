@@ -21,7 +21,9 @@ from circuit_ci.core.schemas import CircuitStateV2
 
 # A kernel-enforced 64-byte file-size ceiling exposes buffered stdout
 # failures that are otherwise deferred to CPython's interpreter shutdown.
-def limited_stdout(alias: str, state: Path, paired: bool, gate: bool, output: Path):
+def limited_stdout(
+    alias: str, state: Path, paired: bool, gate: bool, output: Path, pass_state: bool
+):
     args = [str(Path(sys.executable).with_name(alias)), str(state)]
     if paired:
         plan = state.parent / "plan.json"
@@ -29,12 +31,19 @@ def limited_stdout(alias: str, state: Path, paired: bool, gate: bool, output: Pa
         write_input(
             plan,
             plan_data(
-                value_edit("R1", 1000), base=state_identity(CircuitStateV2.model_validate(raw))
+                value_edit("R1", 100 if pass_state else 1000),
+                base=state_identity(CircuitStateV2.model_validate(raw)),
             ),
         )
         args += ["--plan", str(plan)]
     if gate:
         args.append("--gate")
+
+    normal = subprocess.run(args, capture_output=True, check=False)
+    assert normal.returncode == (3 if gate and not pass_state else 0), normal.stderr
+    report = json.loads(normal.stdout)
+    selected = report["after"]["result"] if paired else report
+    assert selected["status"] == ("AUTO_PASS" if pass_state else "HARD_FAIL")
 
     def set_limit() -> None:
         resource.setrlimit(resource.RLIMIT_FSIZE, (64, 64))
@@ -56,11 +65,11 @@ def test_kernel_stdout_limit_is_controlled(alias, paired, gate, pass_state, tmp_
     raw = fixture(r1=100 if pass_state else 1000, r2=1000)
     raw["generated_at"] = "2026-12-14T00:00:00Z"
     write_input(state, raw)
-    proc = limited_stdout(alias, state, paired, gate, tmp_path / "partial.json")
+    proc = limited_stdout(alias, state, paired, gate, tmp_path / "partial.json", pass_state)
     assert proc.returncode == 1, (proc.returncode, proc.stderr)
     assert b"Traceback" not in proc.stderr
     assert b"output" in proc.stderr.lower() or b"stdout" in proc.stderr.lower()
-    assert (tmp_path / "partial.json").stat().st_size <= 64
+    assert (tmp_path / "partial.json").stat().st_size == 64
 
 
 @pytest.mark.parametrize("alias", ["cci", "circuitci"])
@@ -117,3 +126,60 @@ def test_real_opamp_conflict_default_and_gate(alias, tmp_path):
         assert item["audit"]["pack_version"] == "0.0.3"
         assert item["audit"]["caller_version"] == "conflict-control"
     assert report["audit"]["state_version"] == gate_report["audit"]["state_version"]
+
+
+@pytest.mark.parametrize("alias", ["cci", "circuitci"])
+@pytest.mark.parametrize("gate", [False, True])
+def test_file_receipt_closed_pipe(alias, gate, tmp_path):
+    state = tmp_path / "state.json"
+    out = tmp_path / "report.json"
+    write_input(state, fixture())
+    args = [str(Path(sys.executable).with_name(alias)), str(state), "--out", str(out)]
+    if gate:
+        args.append("--gate")
+    rd, wr = os.pipe()
+    os.close(rd)
+    try:
+        proc = subprocess.run(args, stdout=wr, stderr=subprocess.PIPE, check=False)
+    finally:
+        os.close(wr)
+    assert proc.returncode == 1
+    assert b"Cannot deliver stdout" in proc.stderr
+    assert b"Traceback" not in proc.stderr
+    assert json.loads(out.read_bytes())["status"] == "AUTO_PASS"
+
+
+@pytest.mark.parametrize("fault", ["unexpected", "redirect", "flush", "open"])
+def test_stdout_recovery_faults(fault):
+    driver = """
+import errno
+import sys
+from unittest.mock import patch
+from circuit_ci.cli import app as cli
+fault = sys.argv[1]
+if fault == "unexpected":
+    with patch.object(cli.typer, "echo", side_effect=RuntimeError("unexpected stdout error")):
+        cli._deliver_stdout("report")
+else:
+    def echo(text, **kwargs):
+        if not kwargs.get("err"):
+            raise OSError(errno.EIO, "stdout failure")
+        print(text, file=sys.stderr, flush=True)
+    with patch.object(cli.typer, "echo", side_effect=echo):
+        if fault == "redirect":
+            with patch.object(cli.os, "dup2", side_effect=OSError(errno.EIO, "redirect failure")):
+                cli._deliver_stdout("report")
+        elif fault == "open":
+            with patch("builtins.open", side_effect=OSError(errno.EIO, "open failure")):
+                cli._deliver_stdout("report")
+        else:
+            with patch.object(sys.stdout, "flush", side_effect=OSError(errno.EIO, "flush failure")):
+                cli._deliver_stdout("report")
+"""
+    proc = subprocess.run([sys.executable, "-c", driver, fault], capture_output=True, check=False)
+    assert proc.returncode == 1
+    if fault == "unexpected":
+        assert b"RuntimeError: unexpected stdout error" in proc.stderr
+    else:
+        assert b"Cannot deliver stdout" in proc.stderr
+        assert b"Traceback" not in proc.stderr

@@ -304,16 +304,19 @@ def _deliver_stdout(text: str) -> None:
     try:
         typer.echo(text)
     except OSError as error:
-        # A buffered stdout failure may be retried during interpreter shutdown,
-        # producing exit 120. Redirect only that failed descriptor so shutdown
-        # can flush harmlessly; do not alter successfully delivered streams.
-        with open(os.devnull, "wb") as sink:
-            os.dup2(sink.fileno(), sys.stdout.fileno())
-        sys.stdout.flush()
         try:
             typer.echo(f"Cannot deliver stdout report: {error}", err=True)
         except OSError:
-            pass  # stderr cannot deliver the diagnostic; retain exit 1.
+            pass  # stderr cannot deliver the diagnostic.
+        # A failed buffered stream may be retried during shutdown. Redirect
+        # only that stream; if recovery itself fails, terminate this CLI
+        # process without retrying the failed flush.
+        try:
+            with open(os.devnull, "wb") as sink:
+                os.dup2(sink.fileno(), sys.stdout.fileno())
+            sys.stdout.flush()
+        except OSError:
+            os._exit(1)
         raise typer.Exit(1) from None
 
 
@@ -363,7 +366,7 @@ def lint(
     if out is not None:
         inputs = (state,) if plan is None else (state, plan)
         _write_report(out, text, inputs)
-        typer.echo(f"wrote {out}")
+        _deliver_stdout(f"wrote {out}")
     else:
         _deliver_stdout(text)
     if gate:
