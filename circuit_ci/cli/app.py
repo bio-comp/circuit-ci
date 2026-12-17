@@ -4,6 +4,7 @@ import json
 import os
 import re
 import stat
+import sys
 import tempfile
 from datetime import date
 from decimal import Decimal, InvalidOperation
@@ -298,6 +299,24 @@ def _write_report(out: str, text: str, inputs: tuple[Path, ...]) -> None:
         raise typer.Exit(1) from None
 
 
+def _deliver_stdout(text: str) -> None:
+    """Deliver a stdout report and handle expected write or flush failures."""
+    try:
+        typer.echo(text)
+    except OSError as error:
+        # A buffered stdout failure may be retried during interpreter shutdown,
+        # producing exit 120. Redirect only that failed descriptor so shutdown
+        # can flush harmlessly; do not alter successfully delivered streams.
+        with open(os.devnull, "wb") as sink:
+            os.dup2(sink.fileno(), sys.stdout.fileno())
+        sys.stdout.flush()
+        try:
+            typer.echo(f"Cannot deliver stdout report: {error}", err=True)
+        except OSError:
+            pass  # stderr cannot deliver the diagnostic; retain exit 1.
+        raise typer.Exit(1) from None
+
+
 def _gate_exit_code(status: object) -> int:
     """Only a typed, supported AUTO_PASS is acceptable to the CLI gate."""
     return 0 if status is Status.AUTO_PASS else 3
@@ -346,7 +365,7 @@ def lint(
         _write_report(out, text, inputs)
         typer.echo(f"wrote {out}")
     else:
-        typer.echo(text)
+        _deliver_stdout(text)
     if gate:
         verdict = res.after.result.status if isinstance(res, ChangeReport) else res.status
         raise typer.Exit(code=_gate_exit_code(verdict))

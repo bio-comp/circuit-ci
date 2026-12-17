@@ -38,7 +38,9 @@ report delivery. Paired reports use `after.result.status`, not the before-state.
 Usage/input errors retain exit 2 and controlled execution/delivery failures
 retain exit 1. Neither mode certifies physical safety. Capture the actual
 process exit and use a fresh report path per run; old output can survive failed
-delivery. See [the complete CLI exit matrix](docs/02_cli.md#process-exit-modes) and
+delivery. Expected stdout write/flush failures (including closed pipes) exit
+1; already emitted bytes may be incomplete and must be discarded by consumers.
+See [the complete CLI exit matrix](docs/02_cli.md#process-exit-modes) and
 [issue #12](https://github.com/bio-comp/circuit-ci/issues/12).
 The optional `--out` destination must name a distinct file, not a
 directory-only spelling or final symbolic link; reports are staged in the

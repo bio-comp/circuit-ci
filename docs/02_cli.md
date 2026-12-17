@@ -221,8 +221,14 @@ The gate evaluates the typed engineering result, not rounded numbers,
 rendered messages, finding order or whether edits changed values. Report
 delivery is completed **before** gate exit 3 is returned; a delivery failure
 retains its original exit 1/2 and cannot claim a gate result. In stdout mode,
-JSON is still emitted to stdout; diagnostics remain on stderr. In `--out`
-mode, the existing post-write receipt is preserved, even for a delivered
+JSON is still emitted to stdout; diagnostics remain on stderr. An expected
+stdout write or flush failure (including a closed pipe) is a controlled
+execution failure (exit 1), never a completed reporter or gate verdict. Bytes
+that were already written cannot be retracted; partial output is invalid and
+must not be parsed or treated as a fresh engineering report after failure.
+A failed stdout stream is redirected to a sink only after its I/O failure so
+interpreter-shutdown flushing cannot override exit 1. In `--out` mode, the
+existing post-write receipt is preserved, even for a delivered
 nonpassing gate result. Consumers must check the actual process status of
 **this invocation**, not only whether a report path already exists, its
 modification time, or its previously computed digest: a delivery failure can
