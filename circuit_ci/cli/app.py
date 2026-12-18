@@ -10,7 +10,7 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 from math import isfinite
 from pathlib import Path
-from typing import Optional
+from typing import Optional, TextIO
 
 import typer
 import yaml
@@ -299,25 +299,59 @@ def _write_report(out: str, text: str, inputs: tuple[Path, ...]) -> None:
         raise typer.Exit(1) from None
 
 
-def _deliver_stdout(text: str) -> None:
-    """Deliver a stdout report and handle expected write or flush failures."""
+def _settle_stream(stream: Optional[TextIO], *, failed: bool) -> bool:
+    """Make a stream safe for interpreter shutdown after a delivery failure.
+
+    A stream that just failed is pointed at the null device before its buffer is
+    flushed, so the failed bytes are discarded instead of retried during
+    shutdown. A healthy stream is only flushed, and a closed stream is skipped by
+    shutdown and needs nothing. Returns whether no failing flush remains.
+    """
+    if stream is None:
+        return True
+    if not failed:
+        try:
+            stream.flush()
+            return True
+        except ValueError:
+            return True  # Closed streams are not flushed at shutdown.
+        except OSError:
+            pass  # Fall through and discard the buffer through a sink.
     try:
-        typer.echo(text)
-    except OSError as error:
+        with open(os.devnull, "wb") as sink:
+            os.dup2(sink.fileno(), stream.fileno())
+        stream.flush()
+    except ValueError:
+        return True  # Already closed: shutdown skips it.
+    except OSError:
+        return False
+    return True
+
+
+def _deliver_stdout(text: str) -> None:
+    """Deliver a stdout report; absence or an expected I/O failure is fatal."""
+    stream = sys.stdout
+    reason = "stdout is unavailable"
+    if stream is not None:
         try:
-            typer.echo(f"Cannot deliver stdout report: {error}", err=True)
-        except OSError:
-            pass  # stderr cannot deliver the diagnostic.
-        # A failed buffered stream may be retried during shutdown. Redirect
-        # only that stream; if recovery itself fails, terminate this CLI
-        # process without retrying the failed flush.
-        try:
-            with open(os.devnull, "wb") as sink:
-                os.dup2(sink.fileno(), sys.stdout.fileno())
-            sys.stdout.flush()
-        except OSError:
-            os._exit(1)
-        raise typer.Exit(1) from None
+            typer.echo(text)
+            stream.flush()
+            return
+        except (OSError, ValueError) as error:
+            reason = str(error)
+    try:
+        typer.echo(f"Cannot deliver stdout report: {reason}", err=True)
+        diagnostic_failed = False
+    except (OSError, ValueError):
+        diagnostic_failed = True  # stderr cannot deliver the diagnostic either.
+    # Buffered data on a failed stream may be retried during interpreter
+    # shutdown and would override the required exit 1. Settle both streams; if
+    # recovery itself fails, terminate without another shutdown flush.
+    if not (
+        _settle_stream(stream, failed=True) and _settle_stream(sys.stderr, failed=diagnostic_failed)
+    ):
+        os._exit(1)
+    raise typer.Exit(1) from None
 
 
 def _gate_exit_code(status: object) -> int:

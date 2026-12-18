@@ -149,6 +149,161 @@ def test_file_receipt_closed_pipe(alias, gate, tmp_path):
     assert json.loads(out.read_bytes())["status"] == "AUTO_PASS"
 
 
+def delivery_case(root: Path, pass_state: bool, paired: bool) -> list[str]:
+    """CLI operands for a passing or nonpassing run, optionally with a plan."""
+    state = root / "state.json"
+    raw = fixture(r1=100 if pass_state else 1000, r2=1000)
+    raw["generated_at"] = "2026-12-14T00:00:00Z"
+    write_input(state, raw)
+    args = [str(state)]
+    if paired:
+        plan = root / "plan.json"
+        write_input(
+            plan,
+            plan_data(
+                value_edit("R1", 100 if pass_state else 1000),
+                base=state_identity(CircuitStateV2.model_validate(raw)),
+            ),
+        )
+        args += ["--plan", str(plan)]
+    return args
+
+
+def closed_stdout(alias: str, args: list[str], marker: Path):
+    """Run with descriptor 1 closed before exec under a real shell with set -e."""
+    return subprocess.run(
+        [
+            "bash",
+            "-e",
+            "-c",
+            'marker=$1; shift; "$@" 1>&-; printf continued > "$marker"',
+            "probe",
+            str(marker),
+            str(Path(sys.executable).with_name(alias)),
+            *args,
+        ],
+        capture_output=True,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize("alias", ["cci", "circuitci"])
+@pytest.mark.parametrize("paired", [False, True])
+@pytest.mark.parametrize("gate", [False, True])
+@pytest.mark.parametrize("pass_state", [False, True])
+def test_absent_stdout_is_a_delivery_failure(alias, paired, gate, pass_state, tmp_path):
+    """A closed descriptor 1 must fail the run, not silently complete a gate."""
+    args = delivery_case(tmp_path, pass_state, paired)
+    if gate:
+        args.append("--gate")
+    marker = tmp_path / "continued"
+    proc = closed_stdout(alias, args, marker)
+    assert proc.returncode == 1, (proc.returncode, proc.stderr)
+    assert not marker.exists()
+    assert b"Cannot deliver stdout" in proc.stderr
+    assert b"Traceback" not in proc.stderr
+
+
+@pytest.mark.parametrize("alias", ["cci", "circuitci"])
+@pytest.mark.parametrize("gate", [False, True])
+def test_absent_stdout_receipt_fails_after_file_commit(alias, gate, tmp_path):
+    """The committed report survives, but its undeliverable receipt fails the run."""
+    args = delivery_case(tmp_path, True, False)
+    out = tmp_path / "report.json"
+    args += ["--out", str(out)]
+    if gate:
+        args.append("--gate")
+    marker = tmp_path / "continued"
+    proc = closed_stdout(alias, args, marker)
+    assert proc.returncode == 1, (proc.returncode, proc.stderr)
+    assert not marker.exists()
+    assert json.loads(out.read_bytes())["status"] == "AUTO_PASS"
+    assert b"Cannot deliver stdout" in proc.stderr
+
+
+@pytest.mark.parametrize("alias", ["cci", "circuitci"])
+@pytest.mark.parametrize("gate", [False, True])
+@pytest.mark.parametrize("pass_state", [False, True])
+def test_dev_null_stdout_remains_a_functioning_destination(alias, gate, pass_state, tmp_path):
+    """Intentional redirection to the null device is not an absent stream."""
+    args = delivery_case(tmp_path, pass_state, False)
+    if gate:
+        args.append("--gate")
+    with open(os.devnull, "wb") as sink:
+        proc = subprocess.run(
+            [str(Path(sys.executable).with_name(alias)), *args],
+            stdout=sink,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+    assert proc.returncode == (0 if pass_state or not gate else 3)
+    assert proc.stderr == b""
+
+
+@pytest.mark.parametrize("alias", ["cci", "circuitci"])
+@pytest.mark.parametrize("paired", [False, True])
+@pytest.mark.parametrize("gate", [False, True])
+@pytest.mark.parametrize("mode", ["combined-file", "closed-stderr-pipe", "full-stderr-file"])
+def test_compound_stream_failures_exit_one(alias, paired, gate, mode, tmp_path):
+    """A failed diagnostic stream must not turn exit 1 into shutdown exit 120."""
+    args = delivery_case(tmp_path, True, paired)
+    if gate:
+        args.append("--gate")
+    exe = str(Path(sys.executable).with_name(alias))
+
+    def set_limit() -> None:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (64, 64))
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+
+    output = tmp_path / f"{mode}.stdout"
+    with output.open("wb") as target:
+        if mode == "combined-file":
+            proc = subprocess.run(
+                [exe, *args],
+                stdout=target,
+                stderr=subprocess.STDOUT,
+                preexec_fn=set_limit,
+                check=False,
+            )
+        elif mode == "closed-stderr-pipe":
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            try:
+                proc = subprocess.run(
+                    [exe, *args],
+                    stdout=target,
+                    stderr=write_fd,
+                    preexec_fn=set_limit,
+                    check=False,
+                )
+            finally:
+                os.close(write_fd)
+        else:
+            diagnostic = tmp_path / f"{mode}.stderr"
+            diagnostic.write_bytes(b"x" * 64)
+            with diagnostic.open("ab") as stderr_target:
+                proc = subprocess.run(
+                    [exe, *args],
+                    stdout=target,
+                    stderr=stderr_target,
+                    preexec_fn=set_limit,
+                    check=False,
+                )
+    assert proc.returncode == 1, (mode, proc.returncode)
+
+
+def test_settle_stream_absent_and_closed_need_no_recovery(tmp_path):
+    """Absent or already-closed streams have no buffer left for shutdown."""
+    from circuit_ci.cli import app as cli
+
+    assert cli._settle_stream(None, failed=False)
+    assert cli._settle_stream(None, failed=True)
+    stream = (tmp_path / "closed.txt").open("w")
+    stream.close()
+    assert cli._settle_stream(stream, failed=False)
+    assert cli._settle_stream(stream, failed=True)
+
+
 @pytest.mark.parametrize("fault", ["unexpected", "redirect", "flush", "open"])
 def test_stdout_recovery_faults(fault):
     driver = """

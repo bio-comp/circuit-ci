@@ -221,15 +221,21 @@ The gate evaluates the typed engineering result, not rounded numbers,
 rendered messages, finding order or whether edits changed values. Report
 delivery is completed **before** gate exit 3 is returned; a delivery failure
 retains its original exit 1/2 and cannot claim a gate result. In stdout mode,
-JSON is still emitted to stdout; diagnostics remain on stderr. An expected
-stdout write or flush failure (including a closed pipe) is a controlled
-execution failure (exit 1), never a completed reporter or gate verdict. Bytes
-that were already written cannot be retracted; partial output is invalid and
-must not be parsed or treated as a fresh engineering report after failure.
-A failed stdout stream is redirected to a sink only after its I/O failure so
-interpreter-shutdown flushing cannot override exit 1. If recovery itself fails,
-the CLI terminates with exit 1 without another shutdown flush. A failed stdout
-receipt after atomic file replacement also exits 1; the committed file remains.
+JSON is still emitted to stdout; diagnostics remain on stderr. An absent
+stdout stream (for example, descriptor 1 closed before invocation), or an
+expected stdout write or flush failure (including a closed pipe), is a
+controlled execution failure (exit 1), never a completed reporter or gate
+verdict: the report is explicitly flushed before any verdict is claimed, and
+intentional redirection to a functioning destination such as the null device
+remains supported. Bytes that were already written cannot be retracted;
+partial output is invalid and must not be parsed or treated as a fresh
+engineering report after failure. A failed stream is redirected to a sink only
+after its I/O failure so interpreter-shutdown flushing cannot override exit 1;
+when the stderr diagnostic itself cannot be delivered, stderr is settled the
+same way. If recovery itself fails, the CLI terminates with exit 1 without
+another shutdown flush. A diagnostic is written to stderr when that stream is
+available. A failed stdout receipt after atomic file replacement also exits 1;
+the committed file remains.
 In `--out` mode, the
 existing post-write receipt is preserved, even for a delivered
 nonpassing gate result. Consumers must check the actual process status of
