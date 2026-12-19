@@ -43,7 +43,8 @@ USB/Wi-Fi edition and reports `SUPPORTED_DECLARED_CONFIGURATION`,
 board model, revision and touch variant, required display and page controls,
 the selected USB-only power arrangement, U138 power/UART disconnection,
 firmware target and source provenance. A contradiction outranks unrelated
-missing evidence.
+missing evidence. Freenove's model-level touch designation is evaluated
+independently of the declared physical touch variant.
 
 ```bash
 uv run --locked python examples/build_cases/companion/preflight.py \
@@ -52,11 +53,34 @@ uv run --locked python examples/build_cases/companion/preflight.py \
   examples/build_cases/companion/preflight_cases/contradiction_plus_missing.json --json
 ```
 
+Declaration ingress is intentionally strict: duplicate JSON object keys
+(including escaped spellings that decode to the same key), invalid UTF-8,
+truncated JSON, `NaN`/`Infinity` and non-Boolean values for Boolean evidence are
+rejected rather than coerced. The first engineering action in every report is
+the power/connection prerequisite. Until USB-only power and the detachment of
+both U138 leads are declared and consistent, powered display, bootloader and
+touch checks are deferred; unpowered inspection and offline software checks
+remain available. If only the observed USB power source is unrecorded, the
+report points to the documented single-USB-cable bring-up.
+
 Remaining physical commissioning is reported separately. The report always
 records `physical_acceptance: NOT_ESTABLISHED`, so a supported declaration or
-successful software check is never hardware acceptance. Fixtures are synthetic.
-This example-local evaluator is not a new Circuit-CI state schema or
-feasibility engine; generalization belongs to Issues #3 and #5.
+successful software check is never hardware acceptance. `software_qualification`
+summarizes declared software check results, not independently verified
+qualification. Firmware source-commit and artifact-digest checks establish
+syntactic completeness only; they do not prove that a commit or artifact
+exists, that the artifact came from that commit, or that firmware was installed.
+Fixtures are synthetic. This example-local evaluator is not a new Circuit-CI
+state schema or feasibility engine; generalization belongs to Issues #3 and #5.
+
+Reporter process exit semantics:
+
+| Operation | Exit |
+| --- | --- |
+| Delivered valid configuration report | 0 |
+| Delivered valid contradictory report | 0 |
+| Delivered valid missing-evidence report | 0 |
+| Invalid declaration or unreadable input | 2 |
 
 ## Compile the network companion
 
