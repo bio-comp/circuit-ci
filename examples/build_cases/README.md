@@ -10,6 +10,7 @@ power, indication accuracy and enclosure behavior still need bench verification.
 | `spd/reader/` | Read-only identification of a supported DDR4 SO-DIMM via a dedicated SPD bus |
 | `check-hosts.sh` | Synthetic C++17 production USB/UART, SPD transaction/GPIO, CRC and decoder tests |
 | `replay.py` | Reproduce the legacy Circuit-CI reporter's treatment of 19 declared evidence gaps |
+| `companion/preflight.py` | Declared-evidence preflight for the standalone USB/Wi-Fi edition (Issue #23) |
 
 ## Test the examples
 
@@ -33,6 +34,29 @@ is report metadata, not an exact replay acceptance requirement; the local gate
 qualifies the exact source and installed runtime. Issue #12 owns any future
 process-level verdict contract.
 Host tests and replay are maintained CI and pre-push checks.
+
+## Run the standalone engineering preflight
+
+`companion/preflight.py` evaluates a sanitized declaration of the LAN Lantern
+USB/Wi-Fi edition and reports `SUPPORTED_DECLARED_CONFIGURATION`,
+`CONTRADICTORY_CONFIGURATION` or `MISSING_EVIDENCE`. It covers the declared
+board model, revision and touch variant, required display and page controls,
+the selected USB-only power arrangement, U138 power/UART disconnection,
+firmware target and source provenance. A contradiction outranks unrelated
+missing evidence.
+
+```bash
+uv run --locked python examples/build_cases/companion/preflight.py \
+  examples/build_cases/companion/preflight_cases/supported_standalone.json
+uv run --locked python examples/build_cases/companion/preflight.py \
+  examples/build_cases/companion/preflight_cases/contradiction_plus_missing.json --json
+```
+
+Remaining physical commissioning is reported separately. The report always
+records `physical_acceptance: NOT_ESTABLISHED`, so a supported declaration or
+successful software check is never hardware acceptance. Fixtures are synthetic.
+This example-local evaluator is not a new Circuit-CI state schema or
+feasibility engine; generalization belongs to Issues #3 and #5.
 
 ## Compile the network companion
 

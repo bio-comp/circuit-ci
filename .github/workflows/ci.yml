@@ -35,7 +35,7 @@ jobs:
       - name: Format
         run: uv run --locked ruff format --check .
       - name: Type check
-        run: uv run --locked mypy circuit_ci scripts/check-docs-output.py examples/build_cases/replay.py
+        run: uv run --locked mypy circuit_ci scripts/check-docs-output.py examples/build_cases/replay.py examples/build_cases/companion/preflight.py
       - name: Test and branch coverage
         run: uv run --locked pytest --randomly-seed=42 --cov=circuit_ci --cov-branch --cov-report=term-missing
       - name: Test embedded examples with synthetic inputs

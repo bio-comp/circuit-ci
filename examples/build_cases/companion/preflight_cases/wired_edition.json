@@ -1,0 +1,27 @@
+{
+  "edition": "wired",
+  "board": {
+    "board_model": "FNK0104B",
+    "pcb_revision": "recorded from assembly marking",
+    "touch_variant": "capacitive"
+  },
+  "capabilities": {
+    "display": true,
+    "page_controls": ["boot_button"]
+  },
+  "power": {
+    "selected": "u138_poe",
+    "observed": ["u138_power"]
+  },
+  "u138": {
+    "power_connected": true,
+    "uart_connected": true
+  },
+  "firmware": {
+    "target": "esp32:esp32:esp32s3:CDCOnBoot=cdc,FlashSize=16M,PSRAM=opi",
+    "source_commit": "0123456789abcdef0123456789abcdef01234567"
+  },
+  "physical": {
+    "remaining": ["wired harness continuity and power measurement"]
+  }
+}

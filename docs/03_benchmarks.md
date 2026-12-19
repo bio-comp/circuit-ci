@@ -150,6 +150,15 @@ Current main requires MISSING_DATA; reporter exit 0 means execution succeeded, n
 electrical approval. Issue #12 owns future process-level gate semantics. These projections contain no electrical netlist,
 power measurement, genuine network telemetry or captured DIMM data.
 
+The standalone preflight at `examples/build_cases/companion/preflight.py`
+evaluates sanitized declarations for the LAN Lantern USB/Wi-Fi edition
+(Issue #23) and returns `SUPPORTED_DECLARED_CONFIGURATION`,
+`CONTRADICTORY_CONFIGURATION` or `MISSING_EVIDENCE`; a confirmed contradiction
+outranks unrelated missing evidence. It always reports
+`physical_acceptance: NOT_ESTABLISHED`, so successful software checks cannot be
+read as measured hardware performance. Its declaration format is
+example-local, not a new Circuit-CI state schema.
+
 See issues [#23](https://github.com/bio-comp/circuit-ci/issues/23) and
 [#6](https://github.com/bio-comp/circuit-ci/issues/6) for engineering acceptance.
 Physical build commissioning, native design packs and secure service telemetry remain

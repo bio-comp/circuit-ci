@@ -63,7 +63,7 @@ uv run --locked cci docs/example_state_psu.yaml --pack psu
 uv run --locked cci docs/example_state_v2_psu.yaml --pack psu --plan docs/example_plan_v1_psu.yaml
 uv run --locked ruff check .
 uv run --locked ruff format --check .
-uv run --locked mypy circuit_ci scripts/check-docs-output.py examples/build_cases/replay.py
+uv run --locked mypy circuit_ci scripts/check-docs-output.py examples/build_cases/replay.py examples/build_cases/companion/preflight.py
 uv run --locked pytest --randomly-seed=42
 uv run --locked pytest --randomly-seed=42 --cov=circuit_ci --cov-branch --cov-report=term-missing
 bash examples/build_cases/check-hosts.sh
