@@ -38,6 +38,11 @@ FindingKind = Literal["contradiction", "missing_evidence", "software", "physical
 PowerMode = Literal["ready", "conditional", "blocked"]
 
 FIRMWARE_TARGET = "esp32:esp32:esp32s3:CDCOnBoot=cdc,FlashSize=16M,PSRAM=opi"
+USB_PREREQUISITE = (
+    "Deenergize the hardware for connection changes. Physically verify that both U138 power "
+    "and UART leads are detached. Only then follow the documented standalone single-USB-cable "
+    "procedure."
+)
 TOUCH_FOR_MODEL: dict[BoardModel, TouchVariant] = {
     "FNK0104A": "none",
     "FNK0104B": "capacitive",
@@ -188,10 +193,9 @@ def evaluate(declaration: Declaration) -> PreflightReport:
             "physical",
             "Power and connection prerequisite is unresolved: "
             f"{prerequisite_reason}. Powered hardware checks are not authorized.",
-            "Deenergize the board and U138, physically confirm both U138 leads are detached, "
-            "then follow the maintained single-USB-cable procedure; unpowered inspection and "
-            "offline software checks may continue, while powered display, bootloader and touch "
-            "checks are deferred.",
+            USB_PREREQUISITE
+            + " Unpowered inspection and offline software checks may continue; powered "
+            "display, bootloader and touch checks are deferred.",
             details=[
                 "Connection changes and connector inspection require the hardware deenergized.",
                 "Unpowered inspection of board markings, packaging and connector identity is "
@@ -207,9 +211,10 @@ def evaluate(declaration: Declaration) -> PreflightReport:
             "physical",
             "Both U138 leads are declared detached, but the observed USB power source is not "
             "recorded.",
-            "Follow the documented single-USB-cable bring-up to record observed USB power "
-            "evidence; unpowered inspection and offline software checks may continue, while "
-            "powered display, bootloader and touch checks wait for that evidence.",
+            USB_PREREQUISITE
+            + " Record the observed USB power source from that bring-up; unpowered inspection "
+            "and offline software checks may continue, while powered display, bootloader and "
+            "touch checks wait for that evidence.",
             details=[
                 "The documented single-USB-cable bring-up is how observed power evidence is "
                 "obtained.",
@@ -223,8 +228,9 @@ def evaluate(declaration: Declaration) -> PreflightReport:
             "physical",
             "Declared power and connection prerequisite is consistent: USB-only with both U138 "
             "leads declared detached.",
-            "Physically verify both U138 leads are detached before powered commissioning; a "
-            "declaration does not prove the hardware is safe or disconnected.",
+            "Physically verify both U138 leads are detached before powered commissioning. "
+            "Deenergize the hardware for connection changes; a declaration does not prove the "
+            "hardware is safe or disconnected.",
             details=[
                 "A declaration is not a measurement of detachment or electrical safety.",
                 "Remaining commissioning stays separate from the configuration verdict.",
@@ -243,7 +249,8 @@ def evaluate(declaration: Declaration) -> PreflightReport:
             "edition.not-standalone",
             "contradiction",
             f"Declared edition {declaration.edition!r} is not the standalone USB/Wi-Fi edition.",
-            "Run the wired commissioning procedure; this preflight does not qualify it.",
+            "Return to the standalone USB-only arrangement for this preflight, or use the "
+            "separately maintained wired procedure.",
         )
 
     board = declaration.board
@@ -339,9 +346,12 @@ def evaluate(declaration: Declaration) -> PreflightReport:
             )
 
     observed_next = (
-        "Follow the documented single-USB-cable bring-up and record the observed source."
-        if mode != "blocked"
-        else "Record the observed source only after both U138 leads are confirmed detached."
+        "Deenergize the hardware for connection changes. Physically verify that both U138 power "
+        "and UART leads are detached. Only then follow the documented single-USB-cable bring-up "
+        "and record the observed source."
+        if mode == "conditional"
+        else "Record the observed source only after both U138 power and UART leads are confirmed "
+        "detached."
     )
     power = declaration.power
     if power.selected is None:
@@ -356,7 +366,8 @@ def evaluate(declaration: Declaration) -> PreflightReport:
             "power.selected.not-standalone",
             "contradiction",
             f"Selected power arrangement {power.selected!r} is not USB-only.",
-            "Use the standalone USB/Wi-Fi edition, or a wired commissioning procedure.",
+            "Return to the standalone USB-only arrangement for this preflight, or use the "
+            "separately maintained wired procedure.",
         )
     if power.observed is None:
         add(
@@ -379,16 +390,16 @@ def evaluate(declaration: Declaration) -> PreflightReport:
                 "power.observed.multiple",
                 "contradiction",
                 f"Multiple power sources are declared: {', '.join(sorted(sources))}.",
-                "Deenergize the hardware, then disconnect all but one source before any PC "
-                "connection.",
+                "Deenergize the hardware, then disconnect all but one source and physically "
+                "verify both U138 power and UART leads are detached before any USB connection.",
             )
         if "u138_power" in sources:
             add(
                 "power.observed.u138-power",
                 "contradiction",
                 "U138-derived power is declared in a USB-only preflight.",
-                "Deenergize the hardware, disconnect the U138 power lead, and use one direct USB "
-                "cable.",
+                "Deenergize the hardware, disconnect the U138 power lead, and physically verify "
+                "both U138 power and UART leads are detached before any USB connection.",
             )
         if "usb_host" not in sources:
             add(
@@ -404,32 +415,34 @@ def evaluate(declaration: Declaration) -> PreflightReport:
             "u138.power.unverified",
             "missing_evidence",
             "U138 power connection is unverified.",
-            "Inspect and record whether the U138 5 V lead is connected unpowered; do not connect "
-            "a computer until it is confirmed detached.",
+            "Deenergize the hardware; inspect and record whether the U138 5 V lead is connected "
+            "unpowered. Do not connect a computer until both U138 power and UART leads are "
+            "confirmed detached.",
         )
     elif u138.power_connected:
         add(
             "u138.power.attached",
             "contradiction",
             "U138 power is connected in a USB-only configuration.",
-            "Deenergize the hardware, detach the U138 power lead, and confirm detachment before "
-            "connecting a computer.",
+            "Deenergize the hardware, detach the U138 power lead, and physically verify both U138 "
+            "power and UART leads are detached before connecting a computer.",
         )
     if u138.uart_connected is None:
         add(
             "u138.uart.unverified",
             "missing_evidence",
             "U138 UART connection is unverified.",
-            "Inspect and record whether the UART lead is connected unpowered; do not connect a "
-            "computer until it is confirmed detached.",
+            "Deenergize the hardware; inspect and record whether the UART lead is connected "
+            "unpowered. Do not connect a computer until both U138 power and UART leads are "
+            "confirmed detached.",
         )
     elif u138.uart_connected:
         add(
             "u138.uart.attached",
             "contradiction",
             "U138 UART is connected in a USB-only configuration.",
-            "Deenergize the hardware, detach the UART connector, and confirm detachment before "
-            "connecting a computer.",
+            "Deenergize the hardware, detach the UART connector, and physically verify both U138 "
+            "power and UART leads are detached before connecting a computer.",
         )
 
     firmware = declaration.firmware
@@ -488,8 +501,8 @@ def evaluate(declaration: Declaration) -> PreflightReport:
             (
                 "Complete and record these checks before any handoff claim."
                 if mode == "ready"
-                else "After the power prerequisite is confirmed, complete and record these checks "
-                "before any handoff claim."
+                else "After the physical power/connection prerequisite is confirmed, complete "
+                "and record these checks before any handoff claim."
             ),
             details=list(physical.remaining),
         )
@@ -574,6 +587,24 @@ def _reject_constant(value: str) -> object:
     raise ValueError(f"nonstandard JSON constant: {value}")
 
 
+def _validate_unicode(value: object) -> None:
+    """Reject isolated surrogate code points anywhere in decoded JSON."""
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8", "strict")
+        except UnicodeEncodeError as error:
+            raise ValueError(
+                f"isolated Unicode surrogate in declaration string: {error}"
+            ) from error
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _validate_unicode(key)
+            _validate_unicode(item)
+    elif isinstance(value, list):
+        for item in value:
+            _validate_unicode(item)
+
+
 def load_declaration(path: Path) -> Declaration:
     """Parse one declaration without ambiguous JSON and validate it strictly."""
     data = path.read_bytes()
@@ -589,6 +620,7 @@ def load_declaration(path: Path) -> Declaration:
         )
     except json.JSONDecodeError as error:
         raise ValueError(f"declaration is not valid JSON: {error}") from error
+    _validate_unicode(payload)
     return Declaration.model_validate(payload)
 
 

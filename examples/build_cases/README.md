@@ -55,13 +55,16 @@ uv run --locked python examples/build_cases/companion/preflight.py \
 
 Declaration ingress is intentionally strict: duplicate JSON object keys
 (including escaped spellings that decode to the same key), invalid UTF-8,
-truncated JSON, `NaN`/`Infinity` and non-Boolean values for Boolean evidence are
-rejected rather than coerced. The first engineering action in every report is
-the power/connection prerequisite. Until USB-only power and the detachment of
-both U138 leads are declared and consistent, powered display, bootloader and
-touch checks are deferred; unpowered inspection and offline software checks
-remain available. If only the observed USB power source is unrecorded, the
-report points to the documented single-USB-cable bring-up.
+truncated JSON, `NaN`/`Infinity`, isolated Unicode surrogates and non-Boolean
+values for Boolean evidence are rejected rather than coerced. Valid escaped
+surrogate pairs and ordinary supplementary-plane text are preserved. The first
+engineering action in every report is the power/connection prerequisite, and
+every action that could lead to a USB connection repeats the deenergize and
+verify-both-U138-leads-detached prerequisite. Until USB-only power and the
+detachment of both U138 leads are declared and consistent, powered display,
+bootloader and touch checks are deferred; unpowered inspection and offline
+software checks remain available. If only the observed USB power source is
+unrecorded, the report points to the documented single-USB-cable bring-up.
 
 Remaining physical commissioning is reported separately. The report always
 records `physical_acceptance: NOT_ESTABLISHED`, so a supported declaration or

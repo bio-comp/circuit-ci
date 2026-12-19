@@ -155,11 +155,13 @@ evaluates sanitized declarations for the LAN Lantern USB/Wi-Fi edition
 (Issue #23) and returns `SUPPORTED_DECLARED_CONFIGURATION`,
 `CONTRADICTORY_CONFIGURATION` or `MISSING_EVIDENCE`; a confirmed contradiction
 outranks unrelated missing evidence. Ambiguous JSON (duplicate keys, including
-escaped-equivalent spellings), invalid UTF-8, nonstandard constants and
-non-Boolean Boolean evidence are rejected with exit 2 instead of coerced. The
-power/connection prerequisite is the first engineering action, and powered
-checks are deferred until USB-only power and detachment of both U138 leads are
-declared and consistent. It always reports
+escaped-equivalent spellings), invalid UTF-8, nonstandard constants, isolated
+Unicode surrogates and non-Boolean Boolean evidence are rejected with exit 2
+instead of coerced; valid surrogate pairs and supplementary-plane text are
+preserved. The power/connection prerequisite is the first engineering action,
+connection-oriented actions repeat the deenergize and verify-both-U138-leads
+requirement, and powered checks are deferred until USB-only power and
+detachment of both U138 leads are declared and consistent. It always reports
 `physical_acceptance: NOT_ESTABLISHED`, so successful software checks cannot be
 read as measured hardware performance; `software_qualification` summarizes
 declared results only. Its declaration format is example-local, not a new

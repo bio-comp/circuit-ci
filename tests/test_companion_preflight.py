@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -567,3 +569,282 @@ def test_model_level_touch_capability_is_independent_of_observation(
         assert {"capabilities.touch.unsupported", "board.variant.mismatch"} <= codes(report)
     if label == "unknown-model-none-touch":
         assert "board.model.missing" in codes(report)
+
+
+# --- R2-F1: reject isolated Unicode surrogates ---
+
+SURROGATE_INGRESS: list[tuple[str, str, str]] = [
+    (
+        "revision-high-surrogate",
+        _mutated(
+            "recorded from assembly marking; drawing revision is separate",
+            "\\ud800",
+        ),
+        "surrogate",
+    ),
+    (
+        "revision-low-surrogate",
+        _mutated(
+            "recorded from assembly marking; drawing revision is separate",
+            "\\udfff",
+        ),
+        "surrogate",
+    ),
+    (
+        "commissioning-high-surrogate",
+        _mutated('"first USB boot and recovery"', '"\\ud800"'),
+        "surrogate",
+    ),
+    (
+        "commissioning-low-surrogate",
+        _mutated('"first USB boot and recovery"', '"\\udfff"'),
+        "surrogate",
+    ),
+    (
+        "object-key-surrogate",
+        _mutated('"board_model": "FNK0104B"', '"\\ud800board_model": "FNK0104B"'),
+        "surrogate",
+    ),
+    (
+        "high-surrogate-then-character",
+        _mutated(
+            "recorded from assembly marking; drawing revision is separate",
+            "\\ud800X",
+        ),
+        "surrogate",
+    ),
+    (
+        "two-unpaired-high-surrogates",
+        _mutated(
+            "recorded from assembly marking; drawing revision is separate",
+            "\\ud800\\ud800",
+        ),
+        "surrogate",
+    ),
+    (
+        "duplicate-escaped-key",
+        _mutated(
+            '"power_connected": false',
+            '"power_connected": true,\n    "power_\\u0063onnected": false',
+        ),
+        "duplicate",
+    ),
+]
+
+
+@pytest.mark.parametrize("json_mode", [False, True], ids=["text", "json"])
+@pytest.mark.parametrize(
+    ("label", "content", "diagnostic"),
+    SURROGATE_INGRESS,
+    ids=[case[0] for case in SURROGATE_INGRESS],
+)
+def test_cli_rejects_isolated_surrogates(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    label: str,
+    content: str,
+    diagnostic: str,
+    json_mode: bool,
+) -> None:
+    path = tmp_path / f"{label}.json"
+    path.write_text(content, encoding="utf-8")
+    argv = [str(path), "--json"] if json_mode else [str(path)]
+    assert preflight.main(argv) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert diagnostic in captured.err
+    assert "Traceback" not in captured.err
+
+
+VALID_UNICODE: list[tuple[str, str, str]] = [
+    (
+        "escaped-surrogate-pair",
+        _mutated('"first USB boot and recovery"', '"paired: \\ud83d\\ude00"'),
+        "😀",
+    ),
+    ("accented-text", _mutated('"first USB boot and recovery"', '"café"'), "café"),
+    ("literal-supplementary", _mutated('"first USB boot and recovery"', '"literal: 😀"'), "😀"),
+]
+
+
+@pytest.mark.parametrize("json_mode", [False, True], ids=["text", "json"])
+@pytest.mark.parametrize(
+    ("label", "content", "expected"),
+    VALID_UNICODE,
+    ids=[case[0] for case in VALID_UNICODE],
+)
+def test_cli_preserves_valid_unicode(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    label: str,
+    content: str,
+    expected: str,
+    json_mode: bool,
+) -> None:
+    path = tmp_path / f"{label}.json"
+    path.write_text(content, encoding="utf-8")
+    argv = [str(path), "--json"] if json_mode else [str(path)]
+    assert preflight.main(argv) == 0
+    output = capsys.readouterr().out
+    if json_mode:
+        assert expected in json.dumps(json.loads(output), ensure_ascii=False)
+    else:
+        assert expected in output
+
+
+def test_cli_accepts_the_supported_fixture(capsys: pytest.CaptureFixture[str]) -> None:
+    assert preflight.main([str(SUPPORTED), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["verdict"] == "SUPPORTED_DECLARED_CONFIGURATION"
+
+
+def test_process_entry_point_rejects_an_isolated_surrogate(tmp_path: Path) -> None:
+    script = Path(__file__).resolve().parents[1] / "examples/build_cases/companion/preflight.py"
+    path = tmp_path / "surrogate.json"
+    path.write_text(SURROGATE_INGRESS[0][1], encoding="utf-8")
+    for mode in ([], ["--json"]):
+        result = subprocess.run(
+            [sys.executable, str(script), str(path), *mode],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 2
+        assert result.stdout == ""
+        assert "surrogate" in result.stderr
+        assert "Traceback" not in result.stderr
+
+
+# --- R2-F2: every connection action preserves the complete prerequisite ---
+
+CONNECTION_MARKERS = (
+    "connect a computer",
+    "usb connection",
+    "single-usb-cable",
+    "one direct usb",
+    "usb power",
+)
+
+
+def _preserves_prerequisite(text: str) -> bool:
+    lowered = text.lower()
+    return "deenergize" in lowered and "both u138" in lowered and "detached" in lowered
+
+
+def _assert_connection_actions_preserve_prerequisite(report: PreflightReport) -> int:
+    actions = [finding.next_step or "" for finding in report.findings]
+    actions.extend(report.next_steps)
+    checked = 0
+    for action in actions:
+        lowered = action.lower()
+        if any(marker in lowered for marker in CONNECTION_MARKERS):
+            assert _preserves_prerequisite(action), action
+            checked += 1
+    return checked
+
+
+COMMISSIONING_CASES: list[tuple[str, dict[str, object], str]] = [
+    (
+        "observed-u138-both-attached",
+        {
+            "power": {"selected": "usb_only", "observed": ["u138_power"]},
+            "u138": {"power_connected": True, "uart_connected": True},
+        },
+        "CONTRADICTORY_CONFIGURATION",
+    ),
+    (
+        "both-sources-uart-attached",
+        {
+            "power": {"selected": "usb_only", "observed": ["usb_host", "u138_power"]},
+            "u138": {"power_connected": False, "uart_connected": True},
+        },
+        "CONTRADICTORY_CONFIGURATION",
+    ),
+    (
+        "observed-u138-uart-unknown",
+        {
+            "power": {"selected": "usb_only", "observed": ["u138_power"]},
+            "u138": {"power_connected": False},
+        },
+        "CONTRADICTORY_CONFIGURATION",
+    ),
+    (
+        "detached-observed-absent",
+        {
+            "power": {"selected": "usb_only"},
+            "u138": {"power_connected": False, "uart_connected": False},
+        },
+        "MISSING_EVIDENCE",
+    ),
+    ("supported", {}, "SUPPORTED_DECLARED_CONFIGURATION"),
+    (
+        "missing-board-attached",
+        {
+            "board": {"touch_variant": "unknown"},
+            "u138": {"power_connected": True, "uart_connected": True},
+        },
+        "CONTRADICTORY_CONFIGURATION",
+    ),
+    (
+        "wired-attached",
+        {
+            "edition": "wired",
+            "power": {"selected": "u138_poe", "observed": ["u138_power"]},
+            "u138": {"power_connected": True, "uart_connected": True},
+        },
+        "CONTRADICTORY_CONFIGURATION",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("label", "sections", "verdict"),
+    COMMISSIONING_CASES,
+    ids=[case[0] for case in COMMISSIONING_CASES],
+)
+def test_connection_actions_preserve_the_complete_prerequisite(
+    label: str, sections: dict[str, object], verdict: str
+) -> None:
+    report = evaluate(_declaration(**sections))
+    assert report.verdict == verdict
+    assert report.findings[0].code.startswith("physical.power-prerequisite.")
+    if label == "supported":
+        assert _preserves_prerequisite(report.next_steps[0])
+    else:
+        assert _assert_connection_actions_preserve_prerequisite(report) > 0
+
+
+def test_conditional_usb_verification_precedes_power_observation() -> None:
+    report = evaluate(_declaration(power={"selected": "usb_only"}))
+    finding = report.findings[0]
+    action = finding.next_step or ""
+    assert finding.code == "physical.power-prerequisite.conditional-usb"
+    assert report.next_steps[0] == action
+    assert _preserves_prerequisite(action)
+    assert action.lower().index("physically verify") < action.lower().index("single-usb-cable")
+
+
+def test_u138_power_action_requires_both_leads_detached() -> None:
+    report = evaluate(
+        _declaration(
+            power={"selected": "usb_only", "observed": ["u138_power"]},
+            u138={"power_connected": True, "uart_connected": True},
+        )
+    )
+    finding = next(f for f in report.findings if f.code == "power.observed.u138-power")
+    action = finding.next_step or ""
+    assert "both U138 power and UART leads" in action
+    assert "physically verify" in action.lower()
+
+
+def test_missing_board_identity_keeps_unpowered_inspection_and_offline_checks() -> None:
+    report = evaluate(
+        _declaration(
+            board={"touch_variant": "unknown"},
+            u138={"power_connected": True, "uart_connected": True},
+        )
+    )
+    prerequisite = report.findings[0]
+    details = " ".join(prerequisite.details).lower()
+    assert "unpowered inspection" in details
+    assert "offline compilation" in details
+    assert "deenergize" in (prerequisite.next_step or "").lower()
