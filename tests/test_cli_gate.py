@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -226,18 +227,64 @@ def test_both_hard_and_missing_evidence_keep_hard_first(alias, tmp_path):
     assert any(f["severity"] == "MISSING_DATA" for f in payload["findings"])
 
 
+ANSI_SGR = re.compile(rb"\x1b\[[0-9;:]*m")
+
+
+def strip_sgr(output: bytes) -> bytes:
+    """Remove ANSI SGR styling so option tokens can be compared exactly."""
+    return ANSI_SGR.sub(b"", output)
+
+
+def has_option(output: bytes, option: str) -> bool:
+    """Match one exact long option token after SGR normalization."""
+    return (
+        re.search(
+            rb"(?<![\w-])" + re.escape(option.encode()) + rb"(?![\w-])",
+            strip_sgr(output),
+        )
+        is not None
+    )
+
+
 @pytest.mark.parametrize("alias", ["cci", "circuitci"])
-def test_invalid_input_and_help_are_independent(alias, tmp_path):
+@pytest.mark.parametrize("forced_color", [False, True], ids=["plain", "forced-color"])
+def test_invalid_input_and_help_are_independent(alias, tmp_path, forced_color):
     cli_path = str(Path(sys.executable).with_name(alias))
-    help_result = subprocess.run([cli_path, "--help"], capture_output=True, check=False)
+    environment = dict(os.environ)
+    if forced_color:
+        environment.pop("NO_COLOR", None)
+        environment.update(FORCE_COLOR="1", TERM="xterm-256color", COLUMNS="80")
+    else:
+        environment.pop("FORCE_COLOR", None)
+        environment.update(NO_COLOR="1", TERM="dumb")
+    help_result = subprocess.run(
+        [cli_path, "--help"], capture_output=True, check=False, env=environment
+    )
     assert help_result.returncode == 0
-    assert b"--gate" in help_result.stdout
+    assert help_result.stderr == b""
+    if forced_color:
+        assert ANSI_SGR.search(help_result.stdout)
+    assert has_option(help_result.stdout, "--gate")
     state = tmp_path / "state.json"
     state.write_text('{"schema_version":"v1","schema_version":"v1"}')
     invalid = run_cli(alias, state, gate=True)
     assert invalid.returncode == 2
     assert invalid.stdout == b""
     assert b"Traceback" not in invalid.stderr
+
+
+def test_help_option_normalization_controls():
+    split_hyphens = b"\x1b[1;36m-\x1b[0m\x1b[1;36m-gate\x1b[0m  <bool>"
+    assert strip_sgr(split_hyphens) == b"--gate  <bool>"
+    assert has_option(split_hyphens, "--gate")
+    assert has_option(b"--\x1b[31mgate\x1b[0m  <bool>", "--gate")
+    assert has_option(b"-\x1b[1m-\x1b[0mgate  <bool>", "--gate")
+    assert strip_sgr(b"--gate  <bool>") == b"--gate  <bool>"
+    assert has_option(b"--gate  <bool>", "--gate")
+    assert not has_option(b"-- other options --", "--gate")
+    assert not has_option(b"--gateway  <str>", "--gate")
+    assert not has_option(b"--gated  <bool>", "--gate")
+    assert not has_option(b"--gates  <bool>", "--gate")
 
 
 @pytest.mark.parametrize("alias", ["cci", "circuitci"])
