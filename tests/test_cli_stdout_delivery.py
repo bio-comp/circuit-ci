@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import resource
 import signal
 import subprocess
@@ -304,6 +305,11 @@ def test_settle_stream_absent_and_closed_need_no_recovery(tmp_path):
     assert cli._settle_stream(stream, failed=True)
 
 
+def strip_sgr(output: bytes) -> bytes:
+    """Remove ANSI SGR styling from a captured diagnostic stream."""
+    return re.sub(rb"\x1b\[[0-9;:]*m", b"", output)
+
+
 @pytest.mark.parametrize("fault", ["unexpected", "redirect", "flush", "open"])
 def test_stdout_recovery_faults(fault):
     driver = """
@@ -334,7 +340,11 @@ else:
     proc = subprocess.run([sys.executable, "-c", driver, fault], capture_output=True, check=False)
     assert proc.returncode == 1
     if fault == "unexpected":
-        assert b"RuntimeError: unexpected stdout error" in proc.stderr
+        normalized = strip_sgr(proc.stderr)
+        assert b"RuntimeError: unexpected stdout error" in normalized
+        # Tracebacks carry SGR styling only on some runtimes and terminals.
+        if sys.version_info >= (3, 13) and os.environ.get("FORCE_COLOR"):
+            assert normalized != proc.stderr
     else:
         assert b"Cannot deliver stdout" in proc.stderr
         assert b"Traceback" not in proc.stderr
