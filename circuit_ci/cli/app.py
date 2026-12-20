@@ -4,12 +4,13 @@ import json
 import os
 import re
 import stat
+import sys
 import tempfile
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from math import isfinite
 from pathlib import Path
-from typing import Optional
+from typing import Optional, TextIO
 
 import typer
 import yaml
@@ -27,6 +28,7 @@ from ..core.schemas import (
     LinterResult,
     State,
     StateJsonInputError,
+    Status,
     UnsupportedStateVersion,
     load_json_data,
     validate_state,
@@ -297,6 +299,66 @@ def _write_report(out: str, text: str, inputs: tuple[Path, ...]) -> None:
         raise typer.Exit(1) from None
 
 
+def _settle_stream(stream: Optional[TextIO], *, failed: bool) -> bool:
+    """Make a stream safe for interpreter shutdown after a delivery failure.
+
+    A stream that just failed is pointed at the null device before its buffer is
+    flushed, so the failed bytes are discarded instead of retried during
+    shutdown. A healthy stream is only flushed, and a closed stream is skipped by
+    shutdown and needs nothing. Returns whether no failing flush remains.
+    """
+    if stream is None:
+        return True
+    if not failed:
+        try:
+            stream.flush()
+            return True
+        except ValueError:
+            return True  # Closed streams are not flushed at shutdown.
+        except OSError:
+            pass  # Fall through and discard the buffer through a sink.
+    try:
+        with open(os.devnull, "wb") as sink:
+            os.dup2(sink.fileno(), stream.fileno())
+        stream.flush()
+    except ValueError:
+        return True  # Already closed: shutdown skips it.
+    except OSError:
+        return False
+    return True
+
+
+def _deliver_stdout(text: str) -> None:
+    """Deliver a stdout report; absence or an expected I/O failure is fatal."""
+    stream = sys.stdout
+    reason = "stdout is unavailable"
+    if stream is not None:
+        try:
+            typer.echo(text)
+            stream.flush()
+            return
+        except (OSError, ValueError) as error:
+            reason = str(error)
+    try:
+        typer.echo(f"Cannot deliver stdout report: {reason}", err=True)
+        diagnostic_failed = False
+    except (OSError, ValueError):
+        diagnostic_failed = True  # stderr cannot deliver the diagnostic either.
+    # Buffered data on a failed stream may be retried during interpreter
+    # shutdown and would override the required exit 1. Settle both streams; if
+    # recovery itself fails, terminate without another shutdown flush.
+    if not (
+        _settle_stream(stream, failed=True) and _settle_stream(sys.stderr, failed=diagnostic_failed)
+    ):
+        os._exit(1)
+    raise typer.Exit(1) from None
+
+
+def _gate_exit_code(status: object) -> int:
+    """Only a typed, supported AUTO_PASS is acceptable to the CLI gate."""
+    return 0 if status is Status.AUTO_PASS else 3
+
+
 @app.command()
 def lint(
     state: Path = typer.Argument(
@@ -312,6 +374,9 @@ def lint(
         readable=True,
         dir_okay=False,
         help="Verify an ordered v1 change plan against v2 PSU state",
+    ),
+    gate: bool = typer.Option(
+        False, "--gate", help="Fail closed unless the delivered verdict is AUTO_PASS"
     ),
 ) -> None:
     """Run deterministic lint checks."""
@@ -335,9 +400,12 @@ def lint(
     if out is not None:
         inputs = (state,) if plan is None else (state, plan)
         _write_report(out, text, inputs)
-        typer.echo(f"wrote {out}")
+        _deliver_stdout(f"wrote {out}")
     else:
-        typer.echo(text)
+        _deliver_stdout(text)
+    if gate:
+        verdict = res.after.result.status if isinstance(res, ChangeReport) else res.status
+        raise typer.Exit(code=_gate_exit_code(verdict))
 
 
 def main() -> None:
