@@ -29,6 +29,7 @@ COMMANDS: tuple[tuple[str, ...], ...] = (
         "circuit_ci",
         "scripts/check-docs-output.py",
         "examples/build_cases/replay.py",
+        "examples/build_cases/companion/preflight.py",
     ),
     (
         "uv",

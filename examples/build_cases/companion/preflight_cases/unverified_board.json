@@ -1,0 +1,25 @@
+{
+  "edition": "usb-wifi-standalone",
+  "board": {
+    "touch_variant": "unknown"
+  },
+  "capabilities": {
+    "display": true,
+    "page_controls": ["touch", "boot_button"]
+  },
+  "power": {
+    "selected": "usb_only",
+    "observed": ["usb_host"]
+  },
+  "u138": {
+    "power_connected": false,
+    "uart_connected": false
+  },
+  "firmware": {
+    "target": "esp32:esp32:esp32s3:CDCOnBoot=cdc,FlashSize=16M,PSRAM=opi",
+    "source_commit": "0123456789abcdef0123456789abcdef01234567"
+  },
+  "physical": {
+    "remaining": ["board identity inspection"]
+  }
+}
