@@ -36,6 +36,13 @@ cover equality and adjacent ratings, powers beyond the finite float
 range, caller decimal settings, both installed aliases and paired output.
 The synthetic ratings test software boundaries only.
 
+The bounded-envelope controls in `tests/test_divider_envelope.py` compare
+exact maxima, margins and limiting conditions with independent nodal
+arithmetic. They include the nominal-pass/interior-overload counterexample, an
+executed endpoint-only known-bad control, missing and unsupported evidence,
+stale bindings and Hypothesis-generated positive intervals. They remain
+synthetic software controls, not extrema measurements or physical acceptance.
+
 ## Proposed comparative benchmark — not performed
 
 A future study **could** compare an LLM-only design-proposal baseline against

@@ -30,9 +30,15 @@ uv build
 For the bounded v2 PSU change slice, the focused regression suite is:
 
 ```bash
-uv run --locked pytest --randomly-seed=42 tests/test_connectivity.py tests/test_changes.py tests/test_change_cli.py tests/test_yaml_ingress.py tests/test_rating_reports.py
+uv run --locked pytest --randomly-seed=42 tests/test_connectivity.py tests/test_changes.py tests/test_change_cli.py tests/test_yaml_ingress.py tests/test_rating_reports.py tests/test_divider_envelope.py
 uv run --locked cci docs/example_state_v2_psu.yaml --pack psu --plan docs/example_plan_v1_psu.yaml
 ```
+
+The envelope controls include the nominal-pass/interior-overload
+counterexample with its executed endpoint-only known-bad control, exact and
+adjacent limits, missing or unsupported evidence, stale bindings, fixed
+canonical identity vectors and Hypothesis checks against independent nodal
+arithmetic.
 
 These checks supplement, not replace, the complete gate. Keep the v1 example
 and replay contract unchanged. Compare independently specified canonical bytes,
