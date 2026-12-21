@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from decimal import Decimal
 from fractions import Fraction
 from math import isfinite
 from typing import Annotated, Literal, Self
@@ -54,6 +55,7 @@ ParameterApplicability = Literal[
 RatingApplicability = Literal["steady_dc_resistor_dissipation", "unspecified"]
 DependencyRole = Literal["independent", "fixed", "shared", "correlated", "unknown"]
 ParameterUnit = Literal["V", "ohm"]
+EnvelopeScope = Literal["ideal_unloaded_dc_series_r1_r2_resistor_dissipation"]
 
 PositiveQuantity = Annotated[Quantity, Field(gt=0)]
 
@@ -136,6 +138,7 @@ class DividerEnvelopeRequestV1(StrictStateModel):
     """Complete envelope claim bound to one exact v2 circuit-state identity."""
 
     request_version: Literal["v1"]
+    scope: EnvelopeScope
     base_state_version: str = Field(pattern=r"^sha256:v2:[0-9a-f]{64}$")
     source: NonblankText
     parameters: DividerParametersV1
@@ -146,15 +149,30 @@ _RATIONAL_TEXT = re.compile(r"-?(?:0|[1-9][0-9]*)(?:/[1-9][0-9]*)?")
 
 
 def _render_rational(value: Fraction) -> str:
+    """Render exact digits without the interpreter's int-string digit limit.
+
+    Decimal's integer conversion and fixed-point formatting are independent of
+    both that limit and the caller's decimal context.
+    """
+    numerator = format(Decimal(value.numerator), "f")
     if value.denominator == 1:
-        return str(value.numerator)
-    return f"{value.numerator}/{value.denominator}"
+        return numerator
+    return f"{numerator}/{format(Decimal(value.denominator), 'f')}"
+
+
+def _parse_rational(value: str) -> Fraction:
+    """Parse canonical fraction text without int(str) digit limits."""
+    numerator_text, separator, denominator_text = value.partition("/")
+    numerator = Fraction(Decimal(numerator_text))
+    if not separator:
+        return numerator
+    return numerator / Fraction(Decimal(denominator_text))
 
 
 def _canonical_rational(value: str) -> str:
     if type(value) is not str or _RATIONAL_TEXT.fullmatch(value) is None:
         raise ValueError("expected canonical rational text")
-    if value != _render_rational(Fraction(value)):
+    if value != _render_rational(_parse_rational(value)):
         raise ValueError("rational text is not in canonical reduced form")
     return value
 
@@ -162,18 +180,45 @@ def _canonical_rational(value: str) -> str:
 ExactRational = Annotated[str, AfterValidator(_canonical_rational)]
 
 
-class ResistorEnvelopeV1(StrictStateModel):
-    """One resistor's bounded maximum, applicable limit and signed margin.
+class LimitingConditionV1(StrictStateModel):
+    """Exact maximizer of a bounded power; field-name suffixes carry the unit."""
 
+    r1_ohms: ExactRational
+    r2_ohms: ExactRational
+    vin_v: ExactRational
+
+
+class ResistorEnvelopeV1(StrictStateModel):
+    """One resistor's bounded result, completeness and governing evidence.
+
+    ``evaluation_complete`` requires a qualified maximum, applicable limit and
+    signed margin together. ``facts_used`` is populated only for a complete
+    evaluation; ``unsupported_evidence`` lists the fact paths that withheld it.
     ``signed_margin_watts`` is the applicable limit minus the maximum power, so
     a negative value is an overload. Unavailable facts stay explicitly null.
     """
 
     part_id: Literal["R1", "R2"]
+    evaluation_complete: bool
     applicable_limit_watts: ExactRational | None = None
     maximum_power_watts: ExactRational | None = None
-    maximum_at_r1_ohms: ExactRational | None = None
+    limiting: LimitingConditionV1 | None = None
     signed_margin_watts: ExactRational | None = None
+    facts_used: list[str] = Field(default_factory=list)
+    unsupported_evidence: list[str] = Field(default_factory=list)
+
+
+class GoverningSourcesV1(StrictStateModel):
+    """Caller-declared sources for the evaluated facts, not authenticated retrieval."""
+
+    request: NonblankText
+    vin_v: NonblankText
+    r1_ohms: NonblankText
+    r2_ohms: NonblankText
+    r1_rating: NonblankText | None = None
+    r2_rating: NonblankText | None = None
+    divider_topology: NonblankText | None = None
+    connectivity: NonblankText
 
 
 class DividerEnvelopeReportV1(BaseModel):
@@ -194,10 +239,12 @@ class DividerEnvelopeReportV1(BaseModel):
     )
 
     report_version: Literal["v1"] = "v1"
+    scope: EnvelopeScope
     status: Status
     coverage_complete: bool
     state_version: str = Field(pattern=r"^sha256:v2:[0-9a-f]{64}$")
     request_identity: str = Field(pattern=r"^sha256:envelope-request:v1:[0-9a-f]{64}$")
+    sources: GoverningSourcesV1
     nominal: LinterResult
     r1: ResistorEnvelopeV1
     r2: ResistorEnvelopeV1
@@ -304,11 +351,38 @@ def evaluate_divider_envelope(
 
     findings: list[Finding] = []
     complete = True
+    blockers: dict[str, list[str]] = {"R1": [], "R2": []}
 
-    def withhold(rule_id: str, message: str, *facts: str) -> None:
+    def withhold(
+        rule_id: str,
+        message: str,
+        *facts: str,
+        resistors: tuple[str, ...] = ("R1", "R2"),
+    ) -> None:
         nonlocal complete
         complete = False
         findings.extend(missing(rule_id, message, *facts).findings)
+        for part_id in resistors:
+            blockers[part_id].extend(facts)
+
+    def governing_facts(part_id: str) -> list[str]:
+        return [
+            "request.scope",
+            "request.parameters.vin_v.bounds",
+            "request.parameters.r1_ohms.bounds",
+            "request.parameters.r2_ohms.bounds",
+            f"request.ratings.{part_id.lower()}",
+            "constraints.vin_v",
+            "components.R1.value",
+            "components.R2.value",
+            f"components.{part_id}.max_power_watts",
+            "rule_evidence.divider.topology",
+            "rule_evidence.divider.source",
+            "connectivity.nets",
+            "connectivity.vin_net",
+            "connectivity.return_net",
+            "connectivity.source",
+        ]
 
     topology_facts = (
         "rule_evidence.divider",
@@ -345,6 +419,7 @@ def evaluate_divider_envelope(
         )
         input_ok = False
 
+    applicability_ok = True
     for parameter_id, parameter in (
         ("vin_v", parameters.vin_v),
         ("r1_ohms", parameters.r1_ohms),
@@ -356,6 +431,7 @@ def evaluate_divider_envelope(
                 f"{parameter_id}: require an explicit applicable unloaded-divider scope",
                 f"request.parameters.{parameter_id}.applicability",
             )
+            applicability_ok = False
 
     roles_ok = True
     for parameter_id, parameter, required in (
@@ -423,6 +499,7 @@ def evaluate_divider_envelope(
                 "PSU_ENVELOPE_RATING_UNKNOWN",
                 f"{part_id}: require finite positive applicable power rating",
                 f"components.{part_id}.max_power_watts",
+                resistors=(part_id,),
             )
             applicable = False
         if entry is None:
@@ -430,6 +507,7 @@ def evaluate_divider_envelope(
                 "PSU_ENVELOPE_RATING_UNKNOWN",
                 f"{part_id}: require separate applicable rating evidence",
                 f"request.ratings.{part_id.lower()}",
+                resistors=(part_id,),
             )
             applicable = False
         elif entry.applicability != _RATING_APPLICABILITY:
@@ -437,6 +515,7 @@ def evaluate_divider_envelope(
                 "PSU_ENVELOPE_RATING_UNKNOWN",
                 f"{part_id}: rating applicability is unspecified",
                 f"request.ratings.{part_id.lower()}.applicability",
+                resistors=(part_id,),
             )
             applicable = False
         return applicable
@@ -444,6 +523,7 @@ def evaluate_divider_envelope(
     r1_rating_ok = rating_applicable("R1", validated_request.ratings.r1, r1_limit)
     r2_rating_ok = rating_applicable("R2", validated_request.ratings.r2, r2_limit)
 
+    tolerance_ok = True
     for part_id, part, bounds in (
         ("R1", r1_part, r1_bounds),
         ("R2", r2_part, r2_bounds),
@@ -466,6 +546,7 @@ def evaluate_divider_envelope(
                     "components.R1.tolerance_pct",
                     "request.parameters.r1_ohms.bounds",
                 )
+                tolerance_ok = False
         elif part_id == "R2" and tolerance != 0:
             withhold(
                 "PSU_ENVELOPE_TOLERANCE_INCONSISTENT",
@@ -473,16 +554,19 @@ def evaluate_divider_envelope(
                 "components.R2.tolerance_pct",
                 "request.parameters.r2_ohms.bounds",
             )
+            tolerance_ok = False
 
     r1_maximum: Fraction | None = None
-    r1_maximum_at: Fraction | None = None
     r2_maximum: Fraction | None = None
-    r2_maximum_at: Fraction | None = None
+    r1_limiting: LimitingConditionV1 | None = None
+    r2_limiting: LimitingConditionV1 | None = None
     if (
         topology_ok
         and input_ok
         and roles_ok
         and bounds_ok
+        and applicability_ok
+        and tolerance_ok
         and state_vin is not None
         and state_r2 is not None
         and r1_bounds is not None
@@ -496,16 +580,26 @@ def evaluate_divider_envelope(
         candidates = [low, high]
         if low < r2 < high:
             candidates.append(r2)
-        r1_maximum_at = candidates[0]
-        r1_maximum = _power_r1(vin, r2, candidates[0])
+        best_r1 = candidates[0]
+        best_power = _power_r1(vin, r2, best_r1)
         for candidate in candidates[1:]:
             power = _power_r1(vin, r2, candidate)
-            if power > r1_maximum:
-                r1_maximum, r1_maximum_at = power, candidate
+            if power > best_power:
+                best_r1, best_power = candidate, power
+        r1_maximum = best_power
+        r1_limiting = LimitingConditionV1(
+            r1_ohms=_render_rational(best_r1),
+            r2_ohms=_render_rational(r2),
+            vin_v=_render_rational(vin),
+        )
         # P2 decreases strictly with R1 for positive values: the lower bound
         # is its maximum.
-        r2_maximum_at = low
         r2_maximum = _power_r2(vin, r2, low)
+        r2_limiting = LimitingConditionV1(
+            r1_ohms=_render_rational(low),
+            r2_ohms=_render_rational(r2),
+            vin_v=_render_rational(vin),
+        )
 
     r1_applicable = r1_limit if r1_rating_ok else None
     r2_applicable = r2_limit if r2_rating_ok else None
@@ -515,7 +609,7 @@ def evaluate_divider_envelope(
     if (
         r1_maximum is not None
         and r1_applicable is not None
-        and r1_maximum_at is not None
+        and r1_limiting is not None
         and r1_bounds is not None
         and r1_maximum > r1_applicable
     ):
@@ -528,25 +622,15 @@ def evaluate_divider_envelope(
                     f"> applicable limit {_render_rational(r1_applicable)} W over R1 in "
                     f"[{_render_rational(_exact(r1_bounds.lower))}, "
                     f"{_render_rational(_exact(r1_bounds.upper))}] ohm "
-                    f"(at R1={_render_rational(r1_maximum_at)} ohm)"
+                    f"(at R1={r1_limiting.r1_ohms} ohm)"
                 ),
-                facts_used=[
-                    "request.parameters.vin_v",
-                    "request.parameters.r1_ohms.bounds",
-                    "request.parameters.r2_ohms",
-                    "request.ratings.r1",
-                    "constraints.vin_v",
-                    "components.R1.value",
-                    "components.R2.value",
-                    "components.R1.max_power_watts",
-                    "connectivity.nets",
-                ],
+                facts_used=governing_facts("R1"),
             )
         )
     if (
         r2_maximum is not None
         and r2_applicable is not None
-        and r2_maximum_at is not None
+        and r2_limiting is not None
         and r2_maximum > r2_applicable
     ):
         findings.append(
@@ -556,21 +640,33 @@ def evaluate_divider_envelope(
                 message=(
                     f"R2: maximum bounded ideal DC power {_render_rational(r2_maximum)} W "
                     f"> applicable limit {_render_rational(r2_applicable)} W "
-                    f"at the R1 lower bound {_render_rational(r2_maximum_at)} ohm"
+                    f"at the R1 lower bound {r2_limiting.r1_ohms} ohm"
                 ),
-                facts_used=[
-                    "request.parameters.vin_v",
-                    "request.parameters.r1_ohms.bounds",
-                    "request.parameters.r2_ohms",
-                    "request.ratings.r2",
-                    "constraints.vin_v",
-                    "components.R1.value",
-                    "components.R2.value",
-                    "components.R2.max_power_watts",
-                    "connectivity.nets",
-                ],
+                facts_used=governing_facts("R2"),
             )
         )
+
+    r1_evaluation_complete = (
+        r1_maximum is not None and r1_applicable is not None and r1_margin is not None
+    )
+    r2_evaluation_complete = (
+        r2_maximum is not None and r2_applicable is not None and r2_margin is not None
+    )
+    divider = validated_state.rule_evidence.divider
+    sources = GoverningSourcesV1(
+        request=validated_request.source,
+        vin_v=parameters.vin_v.source,
+        r1_ohms=parameters.r1_ohms.source,
+        r2_ohms=parameters.r2_ohms.source,
+        r1_rating=(
+            None if validated_request.ratings.r1 is None else validated_request.ratings.r1.source
+        ),
+        r2_rating=(
+            None if validated_request.ratings.r2 is None else validated_request.ratings.r2.source
+        ),
+        divider_topology=None if divider is None else divider.source,
+        connectivity=validated_state.connectivity.source,
+    )
 
     nominal_report = lint(validated_state)
     nominal_complete = not any(
@@ -582,24 +678,32 @@ def evaluate_divider_envelope(
         coverage_complete=coverage_complete,
     )
     return DividerEnvelopeReportV1(
+        scope=validated_request.scope,
         status=status,
         coverage_complete=coverage_complete,
         state_version=identity,
         request_identity=envelope_request_identity(validated_request),
+        sources=sources,
         nominal=nominal_report,
         r1=ResistorEnvelopeV1(
             part_id="R1",
+            evaluation_complete=r1_evaluation_complete,
             applicable_limit_watts=_maybe(r1_applicable),
             maximum_power_watts=_maybe(r1_maximum),
-            maximum_at_r1_ohms=_maybe(r1_maximum_at),
+            limiting=r1_limiting,
             signed_margin_watts=_maybe(r1_margin),
+            facts_used=governing_facts("R1") if r1_evaluation_complete else [],
+            unsupported_evidence=([] if r1_evaluation_complete else sorted(set(blockers["R1"]))),
         ),
         r2=ResistorEnvelopeV1(
             part_id="R2",
+            evaluation_complete=r2_evaluation_complete,
             applicable_limit_watts=_maybe(r2_applicable),
             maximum_power_watts=_maybe(r2_maximum),
-            maximum_at_r1_ohms=_maybe(r2_maximum_at),
+            limiting=r2_limiting,
             signed_margin_watts=_maybe(r2_margin),
+            facts_used=governing_facts("R2") if r2_evaluation_complete else [],
+            unsupported_evidence=([] if r2_evaluation_complete else sorted(set(blockers["R2"]))),
         ),
         findings=findings,
     )

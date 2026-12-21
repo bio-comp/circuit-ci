@@ -7,6 +7,8 @@ import decimal
 import hashlib
 import json
 import math
+import subprocess
+import sys
 from fractions import Fraction
 
 import pytest
@@ -137,6 +139,7 @@ def request_raw(
         vin_bounds = (vin, vin)
     return {
         "request_version": "v1",
+        "scope": "ideal_unloaded_dc_series_r1_r2_resistor_dissipation",
         "base_state_version": state_identity(state),
         "source": "synthetic envelope study",
         "parameters": {
@@ -203,7 +206,8 @@ REQUEST_VECTOR_BYTES = (
     b'"source":"resistor datasheet","state_field":"components.R1.max_power_watts","unit":"W"},'
     b'"r2":{"applicability":"steady_dc_resistor_dissipation",'
     b'"source":"resistor datasheet","state_field":"components.R2.max_power_watts","unit":"W"}},'
-    b'"request_version":"v1","source":"synthetic envelope study"}'
+    b'"request_version":"v1","scope":"ideal_unloaded_dc_series_r1_r2_resistor_dissipation",'
+    b'"source":"synthetic envelope study"}'
 )
 
 
@@ -217,9 +221,9 @@ def vector_request() -> DividerEnvelopeRequestV1:
 def test_fixed_canonical_request_vector():
     request = vector_request()
     expected = REQUEST_VECTOR_BYTES
-    assert len(expected) == 1090
+    assert len(expected) == 1152
     assert hashlib.sha256(expected).hexdigest() == (
-        "e8a9a173c0c170fdc4c44ab1214e3fa5b79ca3a06a743cbe2fc61d0e421bbb8a"
+        "21d520cd65c47a724fe9ebb04fcbb320bf71d96efc5039ee7be4a3e139594ba5"
     )
     assert canonical_envelope_request_bytes(request) == expected
     assert envelope_request_identity(request) == (
@@ -390,11 +394,11 @@ def test_decisive_nominal_pass_but_interior_bounded_failure():
     assert report.state_version == state_identity(state)
     assert report.r1.applicable_limit_watts == "719/20000"
     assert report.r1.maximum_power_watts == "9/250"
-    assert report.r1.maximum_at_r1_ohms == "1000"
+    assert report.r1.limiting.r1_ohms == "1000"
     assert report.r1.signed_margin_watts == "-1/20000"
     assert report.r2.applicable_limit_watts == "1/4"
     assert report.r2.maximum_power_watts == "72/1805"
-    assert report.r2.maximum_at_r1_ohms == "900"
+    assert report.r2.limiting.r1_ohms == "900"
     assert report.r2.signed_margin_watts == "1517/7220"
     hard = [finding for finding in report.findings if finding.severity == Severity.HARD]
     assert [finding.rule_id for finding in hard] == ["PSU_ENVELOPE_RESISTOR_WATTAGE"]
@@ -470,7 +474,7 @@ def test_r1_stationary_point_and_endpoints(low, high, limiting):
     # Independent nodal derivation, not the production power expression.
     tap = Fraction(12) * 1000 / (r1 + 1000)
     assert Fraction(report.r1.maximum_power_watts) == (Fraction(12) - tap) ** 2 / r1
-    assert report.r1.maximum_at_r1_ohms == limiting
+    assert report.r1.limiting.r1_ohms == limiting
 
 
 @pytest.mark.parametrize("low,high", [(500, 900), (900, 1100), (1100, 1300), (1000, 1000)])
@@ -479,7 +483,7 @@ def test_r2_maximum_is_at_the_lower_r1_bound(low, high):
     report = run(state, request_raw(state, r1=low, r1_bounds=(low, high)))
     tap = Fraction(12) * 1000 / (Fraction(low) + 1000)
     assert Fraction(report.r2.maximum_power_watts) == tap**2 / 1000
-    assert report.r2.maximum_at_r1_ohms == str(low)
+    assert report.r2.limiting.r1_ohms == str(low)
     # The independent monotonic control: every sampled point is no larger.
     for point in (Fraction(low + high, 2), Fraction(high)):
         other = Fraction(12) * 1000 / (point + 1000)
@@ -622,6 +626,189 @@ def test_report_rejects_noncanonical_exact_values(value):
         ResistorEnvelopeV1(part_id="R1", maximum_power_watts=value)
 
 
+def test_request_scope_is_required_and_typed():
+    raw = request_raw(make_state())
+    del raw["scope"]
+    with pytest.raises(ValueError):
+        DividerEnvelopeRequestV1.model_validate(raw)
+    raw["scope"] = "general"
+    with pytest.raises(ValueError):
+        DividerEnvelopeRequestV1.model_validate(raw)
+
+
+def test_report_carries_scope_identities_sources_and_governing_facts():
+    state = make_state()
+    request = DividerEnvelopeRequestV1.model_validate(request_raw(state))
+    report = evaluate_divider_envelope(state, request)
+    assert report.scope == "ideal_unloaded_dc_series_r1_r2_resistor_dissipation"
+    assert report.state_version == state_identity(state)
+    assert report.request_identity == envelope_request_identity(request)
+    assert report.nominal.status == Status.AUTO_PASS
+    sources = report.sources
+    assert sources.request == request.source
+    assert sources.vin_v == request.parameters.vin_v.source
+    assert sources.r1_ohms == request.parameters.r1_ohms.source
+    assert sources.r2_ohms == request.parameters.r2_ohms.source
+    assert sources.r1_rating == request.ratings.r1.source
+    assert sources.r2_rating == request.ratings.r2.source
+    assert sources.divider_topology == state.rule_evidence.divider.source
+    assert sources.connectivity == state.connectivity.source
+    for resistor, part in ((report.r1, "R1"), (report.r2, "R2")):
+        assert resistor.evaluation_complete
+        assert resistor.unsupported_evidence == []
+        assert f"request.ratings.{part.lower()}" in resistor.facts_used
+        assert f"components.{part}.max_power_watts" in resistor.facts_used
+        assert "request.parameters.r1_ohms.bounds" in resistor.facts_used
+        assert "rule_evidence.divider.topology" in resistor.facts_used
+        assert "connectivity.nets" in resistor.facts_used
+    assert report.r1.limiting.r1_ohms == "1000"
+    assert report.r1.limiting.r2_ohms == "1000"
+    assert report.r1.limiting.vin_v == "12"
+    assert report.r2.limiting.r1_ohms == "900"
+    assert report.r2.limiting.r2_ohms == "1000"
+    assert report.r2.limiting.vin_v == "12"
+
+
+def test_missing_r2_rating_marks_only_r2_incomplete():
+    state = make_state()
+    raw = request_raw(state)
+    raw["ratings"]["r2"] = None
+    report = run(state, raw)
+    assert report.r1.evaluation_complete
+    assert not report.r2.evaluation_complete
+    assert report.r1.maximum_power_watts == "9/250"
+    assert report.r2.maximum_power_watts == "72/1805"
+    assert report.r2.limiting.r1_ohms == "900"
+    assert report.r2.applicable_limit_watts is None
+    assert report.r2.signed_margin_watts is None
+    assert "request.ratings.r2" in report.r2.unsupported_evidence
+    assert "components.R2.max_power_watts" not in report.r2.unsupported_evidence
+    assert report.r1.unsupported_evidence == []
+
+
+def test_unspecified_applicability_marks_both_incomplete_with_evidence():
+    state = make_state()
+    raw = request_raw(state)
+    raw["parameters"]["r1_ohms"]["applicability"] = "unspecified"
+    report = run(state, raw)
+    for resistor in (report.r1, report.r2):
+        assert not resistor.evaluation_complete
+        assert "request.parameters.r1_ohms.applicability" in resistor.unsupported_evidence
+        assert resistor.maximum_power_watts is None
+        assert resistor.limiting is None
+        assert resistor.signed_margin_watts is None
+
+
+def test_auto_pass_report_serializes_completely():
+    state = make_state(r1_limit=0.04)
+    report = run(state)
+    assert report.status == Status.AUTO_PASS
+    assert report.findings == []
+    payload = json.loads(report.model_dump_json())
+    assert payload["scope"] == "ideal_unloaded_dc_series_r1_r2_resistor_dissipation"
+    assert payload["status"] == "AUTO_PASS"
+    assert payload["coverage_complete"] is True
+    assert payload["r1"]["evaluation_complete"] is True
+    assert payload["r1"]["maximum_power_watts"] == "9/250"
+    assert payload["r1"]["applicable_limit_watts"] == "1/25"
+    assert payload["r1"]["signed_margin_watts"] == "1/250"
+    assert payload["r1"]["limiting"] == {
+        "r1_ohms": "1000",
+        "r2_ohms": "1000",
+        "vin_v": "12",
+    }
+    assert payload["r1"]["unsupported_evidence"] == []
+    assert payload["r2"]["evaluation_complete"] is True
+    assert payload["nominal"]["status"] == "AUTO_PASS"
+    assert payload["findings"] == []
+    reloaded = type(report).model_validate_json(report.model_dump_json())
+    assert reloaded.r1 == report.r1
+    assert reloaded.r2 == report.r2
+    assert reloaded.sources == report.sources
+
+
+def test_assigned_920_ohm_nominal_control():
+    state = make_state(r1=920, r1_limit=0.0361)
+    report = run(state, request_raw(state, r1=920))
+    # Independent nodal arithmetic: 12 V across 920 and 1000 ohms.
+    tap = Fraction(12) * 1000 / (Fraction(920) + 1000)
+    nominal_power = (Fraction(12) - tap) ** 2 / Fraction(920)
+    assert nominal_power == Fraction(575, 16) / 1000
+    assert report.nominal.status == Status.AUTO_PASS
+    assert report.status == Status.AUTO_PASS
+    assert report.r1.maximum_power_watts == "9/250"
+    assert report.r1.signed_margin_watts == "1/10000"
+    assert report.r1.limiting.r1_ohms == "1000"
+
+
+@pytest.mark.parametrize("parameter_id", ["r1_ohms", "r2_ohms", "vin_v"])
+def test_unspecified_applicability_prevents_bounded_hard(parameter_id):
+    state = make_state()
+    raw = request_raw(state)
+    raw["parameters"][parameter_id]["applicability"] = "unspecified"
+    report = run(state, raw)
+    assert report.nominal.status == Status.AUTO_PASS
+    assert report.status == Status.MISSING_DATA
+    assert not report.coverage_complete
+    assert "PSU_ENVELOPE_APPLICABILITY_UNKNOWN" in finding_ids(report.findings)
+    assert "PSU_ENVELOPE_RESISTOR_WATTAGE" not in finding_ids(report.findings)
+    assert report.r1.maximum_power_watts is None
+    assert report.r1.signed_margin_watts is None
+    assert report.r2.maximum_power_watts is None
+    assert report.r2.signed_margin_watts is None
+
+
+def test_zero_r1_tolerance_with_nonzero_width_prevents_bounded_hard():
+    state = make_state(r1_tolerance=0)
+    report = run(state)
+    assert report.nominal.status == Status.AUTO_PASS
+    assert report.status == Status.MISSING_DATA
+    assert "PSU_ENVELOPE_TOLERANCE_INCONSISTENT" in finding_ids(report.findings)
+    assert "PSU_ENVELOPE_RESISTOR_WATTAGE" not in finding_ids(report.findings)
+    assert report.r1.maximum_power_watts is None
+    assert report.r1.signed_margin_watts is None
+
+
+def test_nonzero_fixed_r2_tolerance_prevents_bounded_hard():
+    state = make_state(r2_tolerance=1)
+    report = run(state)
+    assert report.nominal.status == Status.AUTO_PASS
+    assert report.status == Status.MISSING_DATA
+    assert "PSU_ENVELOPE_TOLERANCE_INCONSISTENT" in finding_ids(report.findings)
+    assert "PSU_ENVELOPE_RESISTOR_WATTAGE" not in finding_ids(report.findings)
+    assert report.r1.maximum_power_watts is None
+
+
+def test_range_only_r1_hard_survives_missing_r2_rating_evidence():
+    state = make_state()
+    raw = request_raw(state)
+    raw["ratings"]["r2"] = None
+    report = run(state, raw)
+    assert report.nominal.status == Status.AUTO_PASS
+    assert report.status == Status.HARD_FAIL
+    hard = [finding for finding in report.findings if finding.severity == Severity.HARD]
+    assert len(hard) == 1
+    assert hard[0].message.startswith("R1:")
+    assert report.r1.maximum_power_watts == "9/250"
+    assert report.r1.signed_margin_watts == "-1/20000"
+    assert report.r2.applicable_limit_watts is None
+    assert report.r2.signed_margin_watts is None
+
+
+def test_range_only_r2_hard_survives_missing_r1_rating_evidence():
+    state = make_state(r1=1100, r1_limit=0.04, r2_limit=0.035)
+    raw = request_raw(state, r1=1100)
+    raw["ratings"]["r1"] = None
+    report = run(state, raw)
+    assert report.nominal.status == Status.AUTO_PASS
+    assert report.status == Status.HARD_FAIL
+    hard = [finding for finding in report.findings if finding.severity == Severity.HARD]
+    assert len(hard) == 1
+    assert hard[0].message.startswith("R2:")
+    assert report.r1.applicable_limit_watts is None
+    assert report.r1.signed_margin_watts is None
+
+
 def test_loaded_tap_withholds_envelope_and_reuses_the_nominal_predicate():
     raw = state_raw()
     raw["components"]["RX"] = {"part_id": "RX", "kind": "resistor", "value": 100}
@@ -746,6 +933,114 @@ def test_decimal_context_and_rendering_precision_do_not_change_the_decision():
     assert repeated.r2 == baseline.r2
     assert repeated.status == baseline.status
     assert repeated.findings == baseline.findings
+
+
+EXTREME_CHILD = r"""
+import sys
+sys.set_int_max_str_digits(640)
+import decimal, json
+from pathlib import Path
+from circuit_ci.core.schemas import CircuitStateV2
+from circuit_ci.packs.psu.envelope import (
+    DividerEnvelopeRequestV1,
+    DividerEnvelopeReportV1,
+    evaluate_divider_envelope,
+)
+assert sys.get_int_max_str_digits() == 640
+payload = json.loads(Path(sys.argv[1]).read_text())
+state = CircuitStateV2.model_validate(payload["state"])
+request = DividerEnvelopeRequestV1.model_validate(payload["request"])
+with decimal.localcontext() as context:
+    context.prec = 3
+    context.rounding = decimal.ROUND_UP
+    context.Emin, context.Emax = -2, 2
+    for signal in (decimal.Inexact, decimal.Rounded, decimal.Underflow):
+        context.traps[signal] = True
+    report = evaluate_divider_envelope(state, request)
+expected = payload["expected"]
+assert report.status.value == expected["status"]
+assert report.r1.maximum_power_watts == expected["r1_max"]
+assert report.r1.applicable_limit_watts == expected["r1_limit"]
+assert report.r1.signed_margin_watts == expected["r1_margin"]
+assert report.r2.maximum_power_watts == expected["r2_max"]
+assert report.r2.signed_margin_watts == expected["r2_margin"]
+encoded = report.model_dump_json()
+reloaded = DividerEnvelopeReportV1.model_validate_json(encoded)
+assert reloaded.r1 == report.r1 and reloaded.r2 == report.r2
+assert reloaded.findings == report.findings
+assert sys.get_int_max_str_digits() == 640
+print("EXTREME_OK")
+"""
+
+
+def _fraction_text(value: Fraction) -> str:
+    if value.denominator == 1:
+        return str(value.numerator)
+    return f"{value.numerator}/{value.denominator}"
+
+
+@pytest.mark.parametrize(
+    "vin,resistance,extreme",
+    [(1e308, 5e-324, "numerator"), (5e-324, 1e308, "denominator")],
+)
+def test_extreme_exact_rationals_survive_integer_string_limit(vin, resistance, extreme, tmp_path):
+    state = make_state(
+        r1=resistance,
+        r2=resistance,
+        vin=vin,
+        r1_limit=1e300,
+        r2_limit=1e300,
+        cout_dc=vin,
+        cout_rating=1.7e308,
+    )
+    raw_request = request_raw(
+        state,
+        vin=vin,
+        r1=resistance,
+        r2=resistance,
+        r1_bounds=(resistance, resistance),
+    )
+    # Independent nodal oracle; no production helper participates.
+    v, r = Fraction(str(vin)), Fraction(str(resistance))
+    tap = v * r / (r + r)
+    p1 = (v - tap) ** 2 / r
+    p2 = tap**2 / r
+    limit = Fraction(str(1e300))
+    if extreme == "numerator":
+        assert len(str(p1.numerator)) > 640
+    else:
+        assert len(str(p1.denominator)) > 640
+    expected = {
+        "status": "HARD_FAIL" if p1 > limit or p2 > limit else "AUTO_PASS",
+        "r1_max": _fraction_text(p1),
+        "r1_limit": _fraction_text(limit),
+        "r1_margin": _fraction_text(limit - p1),
+        "r2_max": _fraction_text(p2),
+        "r2_margin": _fraction_text(limit - p2),
+    }
+    payload = {
+        "state": state_raw(
+            r1=resistance,
+            r2=resistance,
+            vin=vin,
+            r1_limit=1e300,
+            r2_limit=1e300,
+            cout_dc=vin,
+            cout_rating=1.7e308,
+        ),
+        "request": raw_request,
+        "expected": expected,
+    }
+    data = tmp_path / "extreme.json"
+    data.write_text(json.dumps(payload))
+    parent_limit = sys.get_int_max_str_digits()
+    run = subprocess.run(
+        [sys.executable, "-B", "-c", EXTREME_CHILD, str(data)],
+        capture_output=True,
+    )
+    assert run.returncode == 0, run.stderr.decode(errors="replace")
+    assert b"EXTREME_OK" in run.stdout
+    assert sys.get_int_max_str_digits() == parent_limit
 
 
 @settings(max_examples=25, deadline=None)
