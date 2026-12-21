@@ -189,17 +189,22 @@ class LimitingConditionV1(StrictStateModel):
 
 
 class ResistorEnvelopeV1(StrictStateModel):
-    """One resistor's bounded result, completeness and governing evidence.
+    """One resistor's bounded result, qualification and governing evidence.
 
-    ``evaluation_complete`` requires a qualified maximum, applicable limit and
-    signed margin together. ``facts_used`` is populated only for a complete
-    evaluation; ``unsupported_evidence`` lists the fact paths that withheld it.
+    ``rating_qualified`` records whether an applicable limit was established
+    for this part, independently of the electrical model. ``evaluation_complete``
+    additionally requires a qualified maximum and signed margin together.
+    ``facts_used`` is populated whenever the bounded maximum is qualified; it
+    lists the governing facts except those withheld as unsupported, so a
+    missing rating never erases the calculation provenance.
+    ``unsupported_evidence`` lists the fact paths that withheld qualification.
     ``signed_margin_watts`` is the applicable limit minus the maximum power, so
     a negative value is an overload. Unavailable facts stay explicitly null.
     """
 
     part_id: Literal["R1", "R2"]
     evaluation_complete: bool
+    rating_qualified: bool
     applicable_limit_watts: ExactRational | None = None
     maximum_power_watts: ExactRational | None = None
     limiting: LimitingConditionV1 | None = None
@@ -221,12 +226,71 @@ class GoverningSourcesV1(StrictStateModel):
     connectivity: NonblankText
 
 
+class DeclaredParameterV1(StrictStateModel):
+    """Echo of one declared quantity; declaration is not qualification.
+
+    ``lower`` and ``upper`` carry the exact endpoints of the declared closed
+    interval in ``unit``. Both stay null when no bounds were declared, while an
+    explicitly declared zero-width point has ``lower == upper``.
+    """
+
+    unit: ParameterUnit
+    nominal: ExactRational
+    lower: ExactRational | None = None
+    upper: ExactRational | None = None
+    applicability: ParameterApplicability
+    dependency_role: DependencyRole
+    source: NonblankText
+
+
+class DeclaredParametersV1(StrictStateModel):
+    """Exactly the three declared divider quantities, each with its unit."""
+
+    vin_v: DeclaredParameterV1
+    r1_ohms: DeclaredParameterV1
+    r2_ohms: DeclaredParameterV1
+
+
+class DeclaredEnvelopeV1(StrictStateModel):
+    """The validated request content echoed for visibility, never as evidence.
+
+    This records what the caller declared, including unsupported applicability
+    or roles and absent rating evidence. Qualification is reported separately
+    by ``interval_qualified`` and each resistor's ``rating_qualified``.
+    """
+
+    parameters: DeclaredParametersV1
+    ratings: ResistorRatingEvidenceV1
+
+
+ToleranceField = Literal["components.R1.tolerance_pct", "components.R2.tolerance_pct"]
+
+
+class ToleranceConsultationV1(StrictStateModel):
+    """One consulted legacy tolerance field and what it established.
+
+    ``tolerance_pct`` is never converted into bounds. ``absent`` means the state
+    carried no value, ``not_compared`` a present value with no explicit bounds,
+    and ``consistent``/``inconsistent`` the exact comparison outcome.
+    """
+
+    state_field: ToleranceField
+    value_pct: ExactRational | None = None
+    disposition: Literal["absent", "not_compared", "consistent", "inconsistent"]
+
+
 class DividerEnvelopeReportV1(BaseModel):
     """Envelope evaluation plus the unchanged, separately labeled nominal report.
 
     ``status`` aggregates the nominal findings and the bounded envelope findings
     under the established precedence. ``nominal`` is the ordinary pack report
     unmodified. ``findings`` contains only the bounded-envelope findings.
+    ``declared`` echoes the validated request (units, exact interval endpoints,
+    applicability, dependency roles and sources); a declaration is not a
+    qualification. ``interval_qualified`` says whether that declared R1
+    interval was accepted as the evaluated electrical model, and
+    ``tolerance_consultations`` records every legacy tolerance field consulted
+    with its exact disposition. Ratings are qualified per resistor.
 
     This is a typed output aggregate, not an untrusted ingress boundary; its
     nested envelope values keep their own strict validation.
@@ -244,6 +308,9 @@ class DividerEnvelopeReportV1(BaseModel):
     coverage_complete: bool
     state_version: str = Field(pattern=r"^sha256:v2:[0-9a-f]{64}$")
     request_identity: str = Field(pattern=r"^sha256:envelope-request:v1:[0-9a-f]{64}$")
+    interval_qualified: bool
+    declared: DeclaredEnvelopeV1
+    tolerance_consultations: list[ToleranceConsultationV1]
     sources: GoverningSourcesV1
     nominal: LinterResult
     r1: ResistorEnvelopeV1
@@ -292,6 +359,19 @@ def _positive(value: float | str | None) -> float | None:
 
 def _maybe(value: Fraction | None) -> str | None:
     return None if value is None else _render_rational(value)
+
+
+def _declared_parameter(parameter: EnvelopeParameterV1) -> DeclaredParameterV1:
+    bounds = parameter.bounds
+    return DeclaredParameterV1(
+        unit=parameter.unit,
+        nominal=_render_rational(_exact(parameter.nominal)),
+        lower=None if bounds is None else _render_rational(_exact(bounds.lower)),
+        upper=None if bounds is None else _render_rational(_exact(bounds.upper)),
+        applicability=parameter.applicability,
+        dependency_role=parameter.dependency_role,
+        source=parameter.source,
+    )
 
 
 def _power_r1(vin: Fraction, r2: Fraction, r1: Fraction) -> Fraction:
@@ -383,6 +463,13 @@ def evaluate_divider_envelope(
             "connectivity.return_net",
             "connectivity.source",
         ]
+
+    def used_facts(part_id: str, maximum: Fraction | None) -> list[str]:
+        """Governing facts supporting a qualified maximum, minus withheld ones."""
+        if maximum is None:
+            return []
+        unsupported = set(blockers[part_id])
+        return [fact for fact in governing_facts(part_id) if fact not in unsupported]
 
     topology_facts = (
         "rule_evidence.divider",
@@ -524,13 +611,27 @@ def evaluate_divider_envelope(
     r2_rating_ok = rating_applicable("R2", validated_request.ratings.r2, r2_limit)
 
     tolerance_ok = True
+    tolerance_consultations: list[ToleranceConsultationV1] = []
     for part_id, part, bounds in (
         ("R1", r1_part, r1_bounds),
         ("R2", r2_part, r2_bounds),
     ):
-        if part is None or part.kind != "resistor" or part.tolerance_pct is None:
+        field: ToleranceField = (
+            "components.R1.tolerance_pct" if part_id == "R1" else "components.R2.tolerance_pct"
+        )
+        tolerance = (
+            None if part is None or part.tolerance_pct is None else _exact(part.tolerance_pct)
+        )
+        if part is None or part.kind != "resistor" or tolerance is None:
+            tolerance_consultations.append(
+                ToleranceConsultationV1(
+                    state_field=field,
+                    value_pct=None if tolerance is None else _render_rational(tolerance),
+                    disposition="absent" if tolerance is None else "not_compared",
+                )
+            )
             continue
-        tolerance = _exact(part.tolerance_pct)
+        disposition: Literal["not_compared", "consistent", "inconsistent"] = "not_compared"
         if part_id == "R1" and bounds is not None:
             nominal = _exact(parameters.r1_ohms.nominal)
             expected = (
@@ -538,7 +639,10 @@ def evaluate_divider_envelope(
                 nominal * (1 + tolerance / 100),
             )
             actual = (_exact(bounds.lower), _exact(bounds.upper))
-            if actual != expected:
+            if actual == expected:
+                disposition = "consistent"
+            else:
+                disposition = "inconsistent"
                 withhold(
                     "PSU_ENVELOPE_TOLERANCE_INCONSISTENT",
                     "R1: legacy tolerance_pct disagrees with the explicit bounds; "
@@ -547,14 +651,25 @@ def evaluate_divider_envelope(
                     "request.parameters.r1_ohms.bounds",
                 )
                 tolerance_ok = False
-        elif part_id == "R2" and tolerance != 0:
-            withhold(
-                "PSU_ENVELOPE_TOLERANCE_INCONSISTENT",
-                "R2: a fixed value cannot carry a nonzero legacy tolerance",
-                "components.R2.tolerance_pct",
-                "request.parameters.r2_ohms.bounds",
+        elif part_id == "R2":
+            if tolerance == 0:
+                disposition = "consistent"
+            else:
+                disposition = "inconsistent"
+                withhold(
+                    "PSU_ENVELOPE_TOLERANCE_INCONSISTENT",
+                    "R2: a fixed value cannot carry a nonzero legacy tolerance",
+                    "components.R2.tolerance_pct",
+                    "request.parameters.r2_ohms.bounds",
+                )
+                tolerance_ok = False
+        tolerance_consultations.append(
+            ToleranceConsultationV1(
+                state_field=field,
+                value_pct=_render_rational(tolerance),
+                disposition=disposition,
             )
-            tolerance_ok = False
+        )
 
     r1_maximum: Fraction | None = None
     r2_maximum: Fraction | None = None
@@ -652,6 +767,7 @@ def evaluate_divider_envelope(
     r2_evaluation_complete = (
         r2_maximum is not None and r2_applicable is not None and r2_margin is not None
     )
+    interval_qualified = r1_maximum is not None and r2_maximum is not None
     divider = validated_state.rule_evidence.divider
     sources = GoverningSourcesV1(
         request=validated_request.source,
@@ -683,26 +799,38 @@ def evaluate_divider_envelope(
         coverage_complete=coverage_complete,
         state_version=identity,
         request_identity=envelope_request_identity(validated_request),
+        interval_qualified=interval_qualified,
+        declared=DeclaredEnvelopeV1(
+            parameters=DeclaredParametersV1(
+                vin_v=_declared_parameter(parameters.vin_v),
+                r1_ohms=_declared_parameter(parameters.r1_ohms),
+                r2_ohms=_declared_parameter(parameters.r2_ohms),
+            ),
+            ratings=validated_request.ratings,
+        ),
+        tolerance_consultations=tolerance_consultations,
         sources=sources,
         nominal=nominal_report,
         r1=ResistorEnvelopeV1(
             part_id="R1",
             evaluation_complete=r1_evaluation_complete,
+            rating_qualified=r1_applicable is not None,
             applicable_limit_watts=_maybe(r1_applicable),
             maximum_power_watts=_maybe(r1_maximum),
             limiting=r1_limiting,
             signed_margin_watts=_maybe(r1_margin),
-            facts_used=governing_facts("R1") if r1_evaluation_complete else [],
+            facts_used=used_facts("R1", r1_maximum),
             unsupported_evidence=([] if r1_evaluation_complete else sorted(set(blockers["R1"]))),
         ),
         r2=ResistorEnvelopeV1(
             part_id="R2",
             evaluation_complete=r2_evaluation_complete,
+            rating_qualified=r2_applicable is not None,
             applicable_limit_watts=_maybe(r2_applicable),
             maximum_power_watts=_maybe(r2_maximum),
             limiting=r2_limiting,
             signed_margin_watts=_maybe(r2_margin),
-            facts_used=governing_facts("R2") if r2_evaluation_complete else [],
+            facts_used=used_facts("R2", r2_maximum),
             unsupported_evidence=([] if r2_evaluation_complete else sorted(set(blockers["R2"]))),
         ),
         findings=findings,

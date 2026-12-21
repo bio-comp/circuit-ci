@@ -14,6 +14,7 @@ from fractions import Fraction
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from pydantic import ValidationError
 
 from circuit_ci.core.identity import state_identity
 from circuit_ci.core.schemas import CircuitStateV2, Severity, Status
@@ -620,10 +621,64 @@ def test_nonfixed_vin_bounds_withhold():
     assert "PSU_ENVELOPE_BOUNDS_UNKNOWN" in finding_ids(report.findings)
 
 
-@pytest.mark.parametrize("value", ["2/4", "0.5", "-0", "1/0", "01", "1/-2", 1])
-def test_report_rejects_noncanonical_exact_values(value):
-    with pytest.raises(ValueError):
-        ResistorEnvelopeV1(part_id="R1", maximum_power_watts=value)
+def complete_envelope(**overrides: object) -> ResistorEnvelopeV1:
+    """A fully populated envelope so a mutation fails only at its own field."""
+    fields: dict[str, object] = {
+        "part_id": "R1",
+        "evaluation_complete": True,
+        "rating_qualified": True,
+        "applicable_limit_watts": "1/25",
+        "maximum_power_watts": "9/250",
+        "limiting": {"r1_ohms": "1000", "r2_ohms": "1000", "vin_v": "12"},
+        "signed_margin_watts": "1/250",
+        "facts_used": ["request.parameters.r1_ohms.bounds"],
+        "unsupported_evidence": [],
+    }
+    fields.update(overrides)
+    return ResistorEnvelopeV1(**fields)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("maximum_power_watts", "2/4"),
+        ("maximum_power_watts", "0.5"),
+        ("maximum_power_watts", "-0"),
+        ("maximum_power_watts", "1/0"),
+        ("maximum_power_watts", "01"),
+        ("maximum_power_watts", "1/-2"),
+        ("maximum_power_watts", 1),
+        ("applicable_limit_watts", "2/4"),
+        ("signed_margin_watts", "0.5"),
+        ("limiting", {"r1_ohms": "01", "r2_ohms": "1000", "vin_v": "12"}),
+    ],
+)
+def test_report_rejects_noncanonical_exact_values_at_the_intended_field(field, value):
+    with pytest.raises(ValidationError) as excinfo:
+        complete_envelope(**{field: value})
+    expected = ("limiting", "r1_ohms") if field == "limiting" else (field,)
+    assert [error["loc"] for error in excinfo.value.errors()] == [expected]
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("maximum_power_watts", "9/250"),
+        ("maximum_power_watts", "2/3"),
+        ("applicable_limit_watts", "1/25"),
+        ("signed_margin_watts", "-1/20000"),
+        ("maximum_power_watts", "1/" + "9" * 200),
+        ("limiting", {"r1_ohms": "1/3", "r2_ohms": "1000", "vin_v": "12"}),
+    ],
+)
+def test_report_accepts_and_round_trips_canonical_exact_values(field, value):
+    envelope = complete_envelope(**{field: value})
+    if field == "limiting":
+        assert envelope.limiting is not None
+        assert envelope.limiting.r1_ohms == value["r1_ohms"]  # type: ignore[index]
+    else:
+        assert getattr(envelope, field) == value
+    assert ResistorEnvelopeV1.model_validate_json(envelope.model_dump_json()) == envelope
 
 
 def test_request_scope_is_required_and_typed():
@@ -697,6 +752,164 @@ def test_unspecified_applicability_marks_both_incomplete_with_evidence():
         assert resistor.maximum_power_watts is None
         assert resistor.limiting is None
         assert resistor.signed_margin_watts is None
+
+
+def test_report_exposes_declared_quantities_units_roles_and_sources():
+    state = make_state()
+    report = run(state)
+    declared = report.declared
+    assert declared.parameters.vin_v.unit == "V"
+    assert declared.parameters.vin_v.nominal == "12"
+    assert (declared.parameters.vin_v.lower, declared.parameters.vin_v.upper) == ("12", "12")
+    assert declared.parameters.vin_v.applicability == APPLICABILITY
+    assert declared.parameters.vin_v.dependency_role == "fixed"
+    assert declared.parameters.vin_v.source == "supply datasheet"
+    assert declared.parameters.r1_ohms.unit == "ohm"
+    assert declared.parameters.r1_ohms.nominal == "900"
+    assert (declared.parameters.r1_ohms.lower, declared.parameters.r1_ohms.upper) == (
+        "900",
+        "1100",
+    )
+    assert declared.parameters.r1_ohms.dependency_role == "independent"
+    assert declared.parameters.r2_ohms.dependency_role == "fixed"
+    assert (declared.parameters.r2_ohms.lower, declared.parameters.r2_ohms.upper) == (
+        "1000",
+        "1000",
+    )
+    assert declared.ratings.r1 is not None
+    assert declared.ratings.r1.state_field == "components.R1.max_power_watts"
+    assert declared.ratings.r1.unit == "W"
+    assert declared.ratings.r1.applicability == RATING_APPLICABILITY
+    assert declared.ratings.r1.source == "resistor datasheet"
+    assert declared.ratings.r2 is not None
+
+
+def test_absent_bounds_and_explicit_points_are_distinguished_in_the_report():
+    state = make_state()
+    absent = run(state, request_raw(state, r1_bounds=None))
+    assert (absent.declared.parameters.r1_ohms.lower, absent.declared.parameters.r1_ohms.upper) == (
+        None,
+        None,
+    )
+    assert (
+        absent.declared.parameters.r2_ohms.lower,
+        absent.declared.parameters.r2_ohms.upper,
+    ) == ("1000", "1000")
+    point = run(state, request_raw(state, r1_bounds=(900, 900)))
+    assert (point.declared.parameters.r1_ohms.lower, point.declared.parameters.r1_ohms.upper) == (
+        "900",
+        "900",
+    )
+
+
+def test_absent_rating_evidence_is_declared_as_null_not_invented():
+    state = make_state()
+    raw = request_raw(state)
+    raw["ratings"]["r2"] = None
+    report = run(state, raw)
+    assert report.declared.ratings.r1 is not None
+    assert report.declared.ratings.r2 is None
+
+
+def test_declared_range_is_not_presented_as_qualified():
+    state = make_state()
+    report = run(state)
+    assert report.interval_qualified is True
+    assert report.r1.rating_qualified is True
+    assert report.r2.rating_qualified is True
+    raw = request_raw(state)
+    raw["parameters"]["r1_ohms"]["applicability"] = "unspecified"
+    unsupported = run(state, raw)
+    assert unsupported.declared.parameters.r1_ohms.applicability == "unspecified"
+    assert (
+        unsupported.declared.parameters.r1_ohms.lower,
+        unsupported.declared.parameters.r1_ohms.upper,
+    ) == ("900", "1100")
+    assert unsupported.interval_qualified is False
+    assert unsupported.r1.maximum_power_watts is None
+    # Rating evidence is qualified independently of the electrical model.
+    assert unsupported.r1.rating_qualified is True
+    assert unsupported.r1.evaluation_complete is False
+    inconsistent = run(make_state(r1_tolerance=1))
+    assert inconsistent.interval_qualified is False
+    assert inconsistent.declared.parameters.r1_ohms.upper == "1100"
+    assert inconsistent.r1.maximum_power_watts is None
+    raw = request_raw(state)
+    raw["ratings"]["r2"] = None
+    missing_rating = run(state, raw)
+    assert missing_rating.interval_qualified is True
+    assert missing_rating.r1.rating_qualified is True
+    assert missing_rating.r2.rating_qualified is False
+    assert missing_rating.r2.evaluation_complete is False
+    assert missing_rating.r2.maximum_power_watts == "72/1805"
+
+
+def test_legacy_tolerance_consultation_paths_are_reported_with_dispositions():
+    state = make_state()
+    report = run(state)
+    assert [
+        (entry.state_field, entry.value_pct, entry.disposition)
+        for entry in report.tolerance_consultations
+    ] == [
+        ("components.R1.tolerance_pct", None, "absent"),
+        ("components.R2.tolerance_pct", None, "absent"),
+    ]
+    tolerant = make_state(r1_tolerance=1)
+    consistent = run(tolerant, request_raw(tolerant, r1_bounds=(891, 909)))
+    assert consistent.interval_qualified is True
+    assert consistent.tolerance_consultations[0].value_pct == "1"
+    assert consistent.tolerance_consultations[0].disposition == "consistent"
+    inconsistent = run(tolerant)
+    assert inconsistent.tolerance_consultations[0].disposition == "inconsistent"
+    assert inconsistent.interval_qualified is False
+    uncompared = run(tolerant, request_raw(tolerant, r1_bounds=None))
+    assert uncompared.tolerance_consultations[0].disposition == "not_compared"
+    zero_tolerance = run(make_state(r2_tolerance=0))
+    assert zero_tolerance.tolerance_consultations[1].value_pct == "0"
+    assert zero_tolerance.tolerance_consultations[1].disposition == "consistent"
+    nonzero = run(make_state(r2_tolerance=1))
+    assert nonzero.tolerance_consultations[1].disposition == "inconsistent"
+    assert nonzero.interval_qualified is False
+
+
+def test_calculation_provenance_survives_a_missing_required_rating():
+    state = make_state()
+    raw = request_raw(state)
+    raw["ratings"]["r2"] = None
+    report = run(state, raw)
+    assert report.r2.maximum_power_watts == "72/1805"
+    assert report.r2.limiting is not None
+    assert report.r1.facts_used
+    assert "request.parameters.r1_ohms.bounds" in report.r2.facts_used
+    assert "constraints.vin_v" in report.r2.facts_used
+    assert "components.R2.value" in report.r2.facts_used
+    assert "request.ratings.r2" not in report.r2.facts_used
+    assert "request.ratings.r2" in report.r2.unsupported_evidence
+    raw = request_raw(state)
+    raw["ratings"]["r1"] = None
+    report = run(state, raw)
+    assert report.r1.maximum_power_watts == "9/250"
+    assert "request.ratings.r1" not in report.r1.facts_used
+    assert "request.ratings.r1" in report.r1.unsupported_evidence
+    assert "components.R1.max_power_watts" in report.r1.facts_used
+
+
+def test_two_intervals_both_pass_with_the_same_interior_maximum_but_stay_distinct():
+    state = make_state(r1_limit=0.04)
+    narrow = run(state, request_raw(state, r1_bounds=(900, 1100)))
+    wide = run(state, request_raw(state, r1_bounds=(900, 1200)))
+    for report in (narrow, wide):
+        assert report.status == Status.AUTO_PASS
+        assert report.coverage_complete
+        assert report.r1.maximum_power_watts == "9/250"
+        assert report.r1.signed_margin_watts == "1/250"
+        assert report.r1.limiting.r1_ohms == "1000"
+    assert narrow.request_identity != wide.request_identity
+    narrow_payload = json.loads(narrow.model_dump_json())
+    wide_payload = json.loads(wide.model_dump_json())
+    assert narrow_payload["declared"]["parameters"]["r1_ohms"]["upper"] == "1100"
+    assert wide_payload["declared"]["parameters"]["r1_ohms"]["upper"] == "1200"
+    assert narrow_payload["declared"] != wide_payload["declared"]
 
 
 def test_auto_pass_report_serializes_completely():

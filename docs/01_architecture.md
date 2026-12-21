@@ -223,12 +223,24 @@ Absent bounds are unknown evidence; `lower == upper` is an explicitly declared
 zero-width interval. Only R1 may declare `independent` dependence, and only R2
 and Vin may declare `fixed`. Shared, correlated or unknown roles withhold
 qualification rather than assuming independence. Nonzero-width R2 or Vin
-intervals, missing bounds, missing or inapplicable ratings, a loaded or
-uncertain tap, an `unspecified` applicability, and a tolerance contradiction
-all prevent a qualified bounded calculation. In those conditions the report has
-no extrema, limiting combination or margin for the affected evidence, and no
-bounded overload finding is derived from inputs the model cannot support. A
-malformed request, a stale base identity, or fixed/nominal quantities that
+intervals, missing bounds, a loaded or uncertain tap, an `unspecified`
+applicability, and a tolerance contradiction prevent a qualified bounded
+calculation. The report distinguishes three states:
+
+1. **Electrical model not qualified.** No bounded maximum or limiting
+   combination is reported for the affected resistor, and no bounded overload
+   finding is derived from inputs the model cannot support.
+2. **Model qualified, rating missing or inapplicable.** The mathematical
+   maximum and its complete limiting combination are retained and reported,
+   but there is no applicable limit, signed margin or definitive comparison for
+   that resistor. The missing rating evidence stays visible in
+   `unsupported_evidence` and never suppresses an unrelated resistor's
+   established result or an independent nominal hard finding.
+3. **Model and rating qualified.** The exact maximum, applicable limit, signed
+   margin and comparison are complete; a maximum exceeding the limit is HARD,
+   and equality is not an overload.
+
+A malformed request, a stale base identity, or fixed/nominal quantities that
 disagree with the bound state is rejected without an engineering verdict.
 
 This separates a definitive electrical violation from unavailable applicable
@@ -249,13 +261,21 @@ exact rationals. Evaluation covers both R1 endpoints and the interior
 stationary point `R1 = R2` when it lies strictly inside the interval; R2's
 strictly decreasing power is evaluated at the lower R1 bound. Comparisons are
 exact with no epsilon, so equality to a limit is not an overload. The report
-keeps the ordinary nominal `LinterResult` unchanged and separately labeled, and
-adds, per resistor, evaluation completeness, the bounded maximum, the complete
-limiting combination (`r1_ohms`, `r2_ohms`, `vin_v`), the applicable limit, the
-signed margin (`limit - maximum`, negative on overload), governing fact paths,
-and unsupported evidence paths. Every exact value uses canonical reduced
-fraction text. Declared request, parameter, rating, topology and connectivity
-sources are reported as declarations, never as authenticated retrieval.
+keeps the ordinary nominal `LinterResult` unchanged and separately labeled.
+`declared` echoes the validated request with explicit units, exact interval
+endpoints (both null for absent bounds, equal for an explicit point),
+applicability, dependency roles and per-quantity sources; a declaration is
+never presented as a qualification. `interval_qualified` states whether that
+declared R1 interval was accepted as the evaluated electrical model, and
+`tolerance_consultations` records each legacy `tolerance_pct` field consulted
+with its exact value and disposition without ever converting it into bounds.
+Per resistor the report adds `rating_qualified`, evaluation completeness, the
+bounded maximum, the complete limiting combination (`r1_ohms`, `r2_ohms`,
+`vin_v`), the applicable limit, the signed margin (`limit - maximum`, negative
+on overload), governing fact paths, and unsupported evidence paths. Every
+exact value uses canonical reduced fraction text. Declared request, parameter,
+rating, topology and connectivity sources are reported as declarations, never
+as authenticated retrieval.
 
 Exact rational rendering and parsing use `Decimal` integer conversion and
 fixed-point formatting, so they depend on neither the interpreter's

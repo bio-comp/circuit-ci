@@ -43,8 +43,9 @@ counterexample, an executed endpoint-only known-bad control, the 920 ohm nominal
 control, missing and unsupported evidence, stale bindings and Hypothesis-generated
 positive intervals. Evidence qualification is tested separately: unspecified
 applicability or contradictory legacy tolerance withholds the affected extrema
-and bounded overload, while unrelated missing evidence preserves an established
-range-only HARD finding. Extreme 1e308/5e-324 inputs run in an isolated
+and bounded overload, a missing rating retains the qualified maximum and
+limiting combination while withholding only its limit and margin, and unrelated
+missing evidence preserves an established range-only HARD finding. Extreme 1e308/5e-324 inputs run in an isolated
 subprocess with a 640-digit integer-string limit and a hostile decimal context,
 then verify exact values and report round-trip. They remain synthetic software
 controls, not extrema measurements or physical acceptance.
