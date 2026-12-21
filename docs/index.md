@@ -15,8 +15,10 @@ uv, Ruff, mypy, pytest with branch coverage, and prek.
 
 Start with the [CLI reference](02_cli.md) and the
 [illustrative YAML input](example_state_psu.yaml). Do not energize or build
-a circuit based on this example; it returns MISSING_DATA. A JSON `HARD_FAIL` can still return process
-exit code zero; see [issue #12](https://github.com/bio-comp/circuit-ci/issues/12).
+a circuit based on this example; it returns MISSING_DATA. The default reporter returns 0 for a delivered `HARD_FAIL`, whereas explicit
+`--gate` returns 3. Paired gates select the after-state and retain the existing
+output-delivery precedence; see [the CLI policy](02_cli.md#process-exit-modes)
+and [issue #12](https://github.com/bio-comp/circuit-ci/issues/12).
 The [v2 state](example_state_v2_psu.yaml) and [value-change plan](example_plan_v1_psu.yaml)
 are synthetic software controls: AUTO_PASS before the edit and HARD_FAIL after it.
 

@@ -11,8 +11,11 @@
 4. `circuit_ci/core/changes.py` applies a bounded closed plan atomically to a
    validated v2 PSU state; `verify_change` separately evaluates both snapshots.
 5. `circuit_ci/cli/app.py` validates input state and emits JSON at the root
-   `cci`/`circuitci` invocation. It currently returns process exit code 0
-   for a valid execution even when the JSON verdict is `HARD_FAIL`; see
+   `cci`/`circuitci` invocation. The default reporter exits 0 after valid
+   delivery even for `HARD_FAIL`; explicit `--gate` exits 0 only for typed
+   `AUTO_PASS`, or 3 for nonpassing engineering status, evaluating the paired
+   after-state only. Delivery/input failures retain their original exits; see
+   [CLI policy](02_cli.md#process-exit-modes) and
    [issue #12](https://github.com/bio-comp/circuit-ci/issues/12).
 
 Both rule-pack `lint` functions explicitly reject every non-None `plan` with

@@ -30,11 +30,19 @@ qualification, arbitrary edit application, DigiKey/KiCad Happy integration, SPIC
 measurement-plan generation/execution, physical measurement, production
 telemetry, or source-backed safety approval.
 
-**CLI warning:** a successful `cci` process exit is currently only a reporting
-success. In particular, a JSON `HARD_FAIL` verdict can return shell exit code
-**0**. A shell/CI caller must explicitly parse the JSON and apply its own
-policy (ordinary `status`, or `before.result.status` and `after.result.status` in a change report); it must not use the current CLI as a fail-closed design gate. The
-reporter/gate exit contract is owned by
+**CLI reporter versus gate:** without `--gate`, both entry points preserve
+exit 0 after successfully delivering any valid engineering result, including
+`HARD_FAIL`. Opt in with `--gate` for fail-closed shell consumption: only
+`AUTO_PASS` returns 0; all other supported verdicts return 3 after successful
+report delivery. Paired reports use `after.result.status`, not the before-state.
+Usage/input errors retain exit 2 and controlled execution/delivery failures
+retain exit 1. Neither mode certifies physical safety. Capture the actual
+process exit and use a fresh report path per run; old output can survive failed
+delivery. An absent stdout stream, or an expected stdout write/flush failure
+(including closed pipes), exits 1; already emitted bytes may be incomplete and
+must be discarded by consumers. Intentional redirection to a functioning
+destination such as the null device remains supported.
+See [the complete CLI exit matrix](docs/02_cli.md#process-exit-modes) and
 [issue #12](https://github.com/bio-comp/circuit-ci/issues/12).
 The optional `--out` destination must name a distinct file, not a
 directory-only spelling or final symbolic link; reports are staged in the

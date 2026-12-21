@@ -2,6 +2,12 @@
 
 ## Locked development
 
+For shell/CI acceptance, invoke either installed alias with explicit `--gate`
+and capture its immediate exit; a delivered `AUTO_PASS` exits 0 and all other
+engineering statuses exit 3. The default reporter retains exit 0 on successful
+reporting. Keep independent output validation and per-run fresh report paths;
+see [CLI exit mapping](02_cli.md#process-exit-modes).
+
 From the repository root, use uv with the checked-in lockfile. Python 3.11
 and 3.13 are the CI compatibility matrix; local development defaults to 3.13.
 
