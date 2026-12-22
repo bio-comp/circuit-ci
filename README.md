@@ -25,6 +25,13 @@ Both packs explicitly reject any non-None legacy `ProposedChange`. The bounded v
   identity, with exact rational maxima, limits and signed margins,
   declared-versus-qualified report state and scoped provenance (library API
   only; the CLI remains nominal)
+- Offline, provider-neutral sourcing-evidence evaluation (library API only):
+  exact part and orderable-variant identity, document and specification
+  applicability, preserved search coverage, freshness, lifecycle, quantity,
+  dated delivery and integer landed cost, plus deterministic inventory-gap
+  allocation. Positive results are conditional fixture qualification only
+  (invented synthetic data or frozen historical declarations);
+  `live_procurement_qualified` is always false.
 - Experimental PSU and op-amp rule packs (not physically qualified)
 - Typer `cci` and `circuitci` CLI entry points
 - Four legacy examples plus deterministic conditional-rule regressions
