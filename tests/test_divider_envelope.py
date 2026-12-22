@@ -891,7 +891,9 @@ def test_calculation_provenance_survives_a_missing_required_rating():
     assert report.r1.maximum_power_watts == "9/250"
     assert "request.ratings.r1" not in report.r1.facts_used
     assert "request.ratings.r1" in report.r1.unsupported_evidence
-    assert "components.R1.max_power_watts" in report.r1.facts_used
+    # No applicable rating comparison exists, so the state rating path does
+    # not govern the result merely because the state carries a finite value.
+    assert "components.R1.max_power_watts" not in report.r1.facts_used
 
 
 def test_two_intervals_both_pass_with_the_same_interior_maximum_but_stay_distinct():
@@ -910,6 +912,90 @@ def test_two_intervals_both_pass_with_the_same_interior_maximum_but_stay_distinc
     assert narrow_payload["declared"]["parameters"]["r1_ohms"]["upper"] == "1100"
     assert wide_payload["declared"]["parameters"]["r1_ohms"]["upper"] == "1200"
     assert narrow_payload["declared"] != wide_payload["declared"]
+
+
+def test_unsupported_rating_applicability_does_not_govern_facts():
+    state = make_state(r1_limit=0.04, r2_limit=0.25)
+    raw = request_raw(state)
+    raw["ratings"]["r2"]["applicability"] = "unspecified"
+    report = run(state, raw)
+    assert report.nominal.status == Status.AUTO_PASS
+    assert report.status == Status.MISSING_DATA
+    assert report.interval_qualified is True
+    assert report.r2.maximum_power_watts == "72/1805"
+    assert report.r2.rating_qualified is False
+    assert report.r2.applicable_limit_watts is None
+    assert report.r2.signed_margin_watts is None
+    assert "request.ratings.r2" not in report.r2.facts_used
+    assert "components.R2.max_power_watts" not in report.r2.facts_used
+    assert "request.ratings.r2.applicability" in report.r2.unsupported_evidence
+    assert report.declared.ratings.r2 is not None
+    assert report.declared.ratings.r2.applicability == "unspecified"
+    assert "request.ratings.r1" in report.r1.facts_used
+    assert "components.R1.max_power_watts" in report.r1.facts_used
+
+
+@pytest.mark.parametrize("part_id", ["R1", "R2"])
+def test_missing_state_rating_removes_only_its_governing_paths(part_id):
+    state = make_state(**{f"{part_id.lower()}_limit": None})
+    report = run(state)
+    part = getattr(report, part_id.lower())
+    other_id = "R2" if part_id == "R1" else "R1"
+    other = getattr(report, other_id.lower())
+    assert part.maximum_power_watts is not None
+    assert part.rating_qualified is False
+    assert part.applicable_limit_watts is None
+    assert f"components.{part_id}.max_power_watts" not in part.facts_used
+    assert f"request.ratings.{part_id.lower()}" not in part.facts_used
+    assert f"components.{part_id}.max_power_watts" in part.unsupported_evidence
+    assert f"request.ratings.{other_id.lower()}" in other.facts_used
+    assert f"components.{other_id}.max_power_watts" in other.facts_used
+
+
+@pytest.mark.parametrize("part_id", ["R1", "R2"])
+def test_missing_rating_declaration_removes_only_its_governing_paths(part_id):
+    state = make_state()
+    raw = request_raw(state)
+    raw["ratings"][part_id.lower()] = None
+    report = run(state, raw)
+    part = getattr(report, part_id.lower())
+    other_id = "R2" if part_id == "R1" else "R1"
+    other = getattr(report, other_id.lower())
+    assert part.maximum_power_watts is not None
+    assert part.rating_qualified is False
+    assert f"request.ratings.{part_id.lower()}" not in part.facts_used
+    assert f"request.ratings.{part_id.lower()}" in part.unsupported_evidence
+    assert f"request.ratings.{other_id.lower()}" in other.facts_used
+
+
+def test_range_only_hard_survives_inapplicable_unrelated_rating():
+    state = make_state()
+    raw = request_raw(state)
+    raw["ratings"]["r2"]["applicability"] = "unspecified"
+    report = run(state, raw)
+    assert report.nominal.status == Status.AUTO_PASS
+    assert report.status == Status.HARD_FAIL
+    hard = [finding for finding in report.findings if finding.severity == Severity.HARD]
+    assert len(hard) == 1
+    assert hard[0].message.startswith("R1:")
+    assert report.r2.rating_qualified is False
+
+
+def test_r2_tolerance_disposition_does_not_depend_on_r2_bounds():
+    state = make_state(r2_tolerance=0)
+    assert run(state).tolerance_consultations[1].disposition == "consistent"
+    absent = run(state, request_raw(state, r2_bounds=None))
+    assert absent.tolerance_consultations[1].disposition == "consistent"
+    assert absent.interval_qualified is False
+    assert "PSU_ENVELOPE_BOUNDS_UNKNOWN" in finding_ids(absent.findings)
+    wide = run(state, request_raw(state, r2_bounds=(900, 1100)))
+    assert wide.tolerance_consultations[1].disposition == "consistent"
+    assert wide.interval_qualified is False
+    nonzero = make_state(r2_tolerance=1)
+    absent_nonzero = run(nonzero, request_raw(nonzero, r2_bounds=None))
+    assert absent_nonzero.tolerance_consultations[1].disposition == "inconsistent"
+    assert "PSU_ENVELOPE_TOLERANCE_INCONSISTENT" in finding_ids(absent_nonzero.findings)
+    assert absent_nonzero.interval_qualified is False
 
 
 def test_auto_pass_report_serializes_completely():

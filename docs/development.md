@@ -36,10 +36,12 @@ uv run --locked cci docs/example_state_v2_psu.yaml --pack psu --plan docs/exampl
 
 The envelope controls include the nominal-pass/interior-overload
 counterexample with its executed endpoint-only known-bad control, exact and
-adjacent limits, evidence qualification, per-resistor isolation, fixed
-canonical identity vectors, Hypothesis checks against independent nodal
-arithmetic, and extreme rationals rendered/reparsed in a subprocess with a
-640-digit integer-string limit and a hostile decimal context.
+adjacent limits, evidence qualification, governing-fact attribution for
+qualified versus unqualified rating evidence, legacy-tolerance dispositions
+independent of declared bounds, per-resistor isolation, fixed canonical
+identity vectors, Hypothesis checks against independent nodal arithmetic, and
+extreme rationals rendered/reparsed in a subprocess with a 640-digit
+integer-string limit and a hostile decimal context.
 
 These checks supplement, not replace, the complete gate. Keep the v1 example
 and replay contract unchanged. Compare independently specified canonical bytes,

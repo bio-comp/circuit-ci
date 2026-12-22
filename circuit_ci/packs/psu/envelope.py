@@ -195,8 +195,9 @@ class ResistorEnvelopeV1(StrictStateModel):
     for this part, independently of the electrical model. ``evaluation_complete``
     additionally requires a qualified maximum and signed margin together.
     ``facts_used`` is populated whenever the bounded maximum is qualified; it
-    lists the governing facts except those withheld as unsupported, so a
-    missing rating never erases the calculation provenance.
+    lists the calculation facts plus rating evidence only for a qualified
+    rating comparison, so a missing rating never erases the calculation
+    provenance but is never attributed as governing either.
     ``unsupported_evidence`` lists the fact paths that withheld qualification.
     ``signed_margin_watts`` is the applicable limit minus the maximum power, so
     a negative value is an overload. Unavailable facts stay explicitly null.
@@ -270,8 +271,12 @@ class ToleranceConsultationV1(StrictStateModel):
     """One consulted legacy tolerance field and what it established.
 
     ``tolerance_pct`` is never converted into bounds. ``absent`` means the state
-    carried no value, ``not_compared`` a present value with no explicit bounds,
-    and ``consistent``/``inconsistent`` the exact comparison outcome.
+    carried no value. For R1, ``not_compared`` is a present value without
+    explicit bounds to compare. R2 is compared with the required fixed-value
+    model even when its bounds are absent or invalid, so a present R2 value is
+    always ``consistent`` (zero) or ``inconsistent`` (nonzero).
+    ``consistent``/``inconsistent`` record the exact comparison outcome; a
+    consistent tolerance check does not qualify the interval itself.
     """
 
     state_field: ToleranceField
@@ -445,17 +450,16 @@ def evaluate_divider_envelope(
         for part_id in resistors:
             blockers[part_id].extend(facts)
 
-    def governing_facts(part_id: str) -> list[str]:
+    def calculation_facts() -> list[str]:
+        """Paths that support the bounded electrical maximum itself."""
         return [
             "request.scope",
             "request.parameters.vin_v.bounds",
             "request.parameters.r1_ohms.bounds",
             "request.parameters.r2_ohms.bounds",
-            f"request.ratings.{part_id.lower()}",
             "constraints.vin_v",
             "components.R1.value",
             "components.R2.value",
-            f"components.{part_id}.max_power_watts",
             "rule_evidence.divider.topology",
             "rule_evidence.divider.source",
             "connectivity.nets",
@@ -464,12 +468,27 @@ def evaluate_divider_envelope(
             "connectivity.source",
         ]
 
-    def used_facts(part_id: str, maximum: Fraction | None) -> list[str]:
-        """Governing facts supporting a qualified maximum, minus withheld ones."""
+    def rating_facts(part_id: str) -> list[str]:
+        """Paths of one rating comparison; governing only when qualified."""
+        return [f"request.ratings.{part_id.lower()}", f"components.{part_id}.max_power_watts"]
+
+    def governing_facts(part_id: str) -> list[str]:
+        return [*calculation_facts(), *rating_facts(part_id)]
+
+    def used_facts(part_id: str, maximum: Fraction | None, rating_qualified: bool) -> list[str]:
+        """Paths supporting the qualified maximum and any qualified rating.
+
+        A consulted path is not evidence for a result: rating declarations and
+        state ratings appear here only when the comparison was qualified.
+        Unqualified declarations remain visible in ``declared`` and
+        ``unsupported_evidence`` instead.
+        """
         if maximum is None:
             return []
-        unsupported = set(blockers[part_id])
-        return [fact for fact in governing_facts(part_id) if fact not in unsupported]
+        return [
+            *calculation_facts(),
+            *(rating_facts(part_id) if rating_qualified else []),
+        ]
 
     topology_facts = (
         "rule_evidence.divider",
@@ -819,7 +838,7 @@ def evaluate_divider_envelope(
             maximum_power_watts=_maybe(r1_maximum),
             limiting=r1_limiting,
             signed_margin_watts=_maybe(r1_margin),
-            facts_used=used_facts("R1", r1_maximum),
+            facts_used=used_facts("R1", r1_maximum, r1_applicable is not None),
             unsupported_evidence=([] if r1_evaluation_complete else sorted(set(blockers["R1"]))),
         ),
         r2=ResistorEnvelopeV1(
@@ -830,7 +849,7 @@ def evaluate_divider_envelope(
             maximum_power_watts=_maybe(r2_maximum),
             limiting=r2_limiting,
             signed_margin_watts=_maybe(r2_margin),
-            facts_used=used_facts("R2", r2_maximum),
+            facts_used=used_facts("R2", r2_maximum, r2_applicable is not None),
             unsupported_evidence=([] if r2_evaluation_complete else sorted(set(blockers["R2"]))),
         ),
         findings=findings,

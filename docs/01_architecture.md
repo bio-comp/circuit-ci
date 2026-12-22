@@ -269,10 +269,15 @@ never presented as a qualification. `interval_qualified` states whether that
 declared R1 interval was accepted as the evaluated electrical model, and
 `tolerance_consultations` records each legacy `tolerance_pct` field consulted
 with its exact value and disposition without ever converting it into bounds.
+R1's tolerance is compared only against explicit bounds; R2's is compared
+against the required fixed-value model even when its bounds are absent or
+invalid, so a consistent tolerance check never implies a qualified interval.
 Per resistor the report adds `rating_qualified`, evaluation completeness, the
 bounded maximum, the complete limiting combination (`r1_ohms`, `r2_ohms`,
 `vin_v`), the applicable limit, the signed margin (`limit - maximum`, negative
-on overload), governing fact paths, and unsupported evidence paths. Every
+on overload), governing fact paths (calculation provenance for a qualified
+maximum, plus rating evidence only when the rating comparison is qualified), and
+unsupported evidence paths. Every
 exact value uses canonical reduced fraction text. Declared request, parameter,
 rating, topology and connectivity sources are reported as declarations, never
 as authenticated retrieval.
