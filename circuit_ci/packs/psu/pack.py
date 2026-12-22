@@ -67,7 +67,8 @@ def _part_nets(state: CircuitStateV2, part_id: str) -> set[str]:
     }
 
 
-def _wired_divider(state: CircuitStateV2) -> bool:
+def divider_topology_supported(state: CircuitStateV2) -> bool:
+    """R1 across supply/tap, R2 across tap/return, and no other tap terminal."""
     graph = state.connectivity
     first, second = _part_nets(state, "R1"), _part_nets(state, "R2")
     if len(first) != 2 or len(second) != 2:
@@ -97,7 +98,7 @@ def check_divider_resistor_dissipation(state: State) -> RuleCheck:
     if (
         evidence is None
         or (isinstance(state, CircuitState) and state.netlist_graph)
-        or (isinstance(state, CircuitStateV2) and not _wired_divider(state))
+        or (isinstance(state, CircuitStateV2) and not divider_topology_supported(state))
     ):
         return missing(
             "PSU_DIVIDER_TOPOLOGY_UNKNOWN",

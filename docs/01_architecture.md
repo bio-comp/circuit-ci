@@ -6,6 +6,8 @@
    proposed edits, findings, audit packets, and measurement-plan **records**.
 2. `circuit_ci/packs/{psu,opamp}/pack.py` provide deterministic checks
    under explicit, narrow evidence declarations; no schematic inference.
+   `circuit_ci/packs/psu/envelope.py` adds a strict bounded operating-envelope
+   request for the ideal divider (library API only).
 3. `circuit_ci/core/engine.py` preserves all findings and requires
    explicit rule coverage before approval.
 4. `circuit_ci/core/changes.py` applies a bounded closed plan atomically to a
@@ -194,6 +196,122 @@ See the [synthetic v2 state](example_state_v2_psu.yaml) and
 36/3025 W before and 9/250 W after, so the result transitions from
 AUTO_PASS to HARD_FAIL with `PSU_RATING_RESISTOR_WATTAGE` on R1.
 
+## Bounded divider operating envelope (v1 request)
+
+`circuit_ci.packs.psu.envelope` adds a strict, versioned request bound to an
+exact v2 state identity. It supports exactly one independently bounded R1, a
+fixed R2 and a fixed Vin in the ideal unloaded series topology already required
+by the PSU divider rule. It is a **library contract**: the installed CLI
+remains nominal and has no argument that consumes it. Machine-report and gate
+integration remains in the #12B slice of
+[issue #12](https://github.com/bio-comp/circuit-ci/issues/12).
+
+`DividerEnvelopeRequestV1` carries `request_version: v1`, an explicit
+`scope: ideal_unloaded_dc_series_r1_r2_resistor_dissipation`, the exact
+`base_state_version: sha256:v2:<hex>`, a nonblank request `source`, the three
+explicitly identified quantities `vin_v`, `r1_ohms` and `r2_ohms`, and separate
+rating evidence for R1 and R2. Each parameter declares an explicit unit (`V` or
+`ohm`), a positive finite `nominal`, optional closed `bounds`, a nonblank
+`source`, an `applicability`, and a `dependency_role`. Each rating entry
+declares unit `W`, a nonblank source, an applicability, and the exact state
+field it qualifies (`components.R1.max_power_watts` or
+`components.R2.max_power_watts`). Adding `scope` was an intentional
+prepublication contract correction; the fixed request identity vector changed
+with it, while every integrated v1/v2 state and change-plan vector is unchanged.
+
+Absent bounds are unknown evidence; `lower == upper` is an explicitly declared
+zero-width interval. Only R1 may declare `independent` dependence, and only R2
+and Vin may declare `fixed`. Shared, correlated or unknown roles withhold
+qualification rather than assuming independence. Nonzero-width R2 or Vin
+intervals, missing bounds, a loaded or uncertain tap, an `unspecified`
+applicability, and a tolerance contradiction prevent a qualified bounded
+calculation. The report distinguishes three states:
+
+1. **Electrical model not qualified.** No bounded maximum or limiting
+   combination is reported for the affected resistor, and no bounded overload
+   finding is derived from inputs the model cannot support.
+2. **Model qualified, rating missing or inapplicable.** The mathematical
+   maximum and its complete limiting combination are retained and reported,
+   but there is no applicable limit, signed margin or definitive comparison for
+   that resistor. The missing rating evidence stays visible in
+   `unsupported_evidence` and never suppresses an unrelated resistor's
+   established result or an independent nominal hard finding.
+3. **Model and rating qualified.** The exact maximum, applicable limit, signed
+   margin and comparison are complete; a maximum exceeding the limit is HARD,
+   and equality is not an overload.
+
+A malformed request, a stale base identity, or fixed/nominal quantities that
+disagree with the bound state is rejected without an engineering verdict.
+
+This separates a definitive electrical violation from unavailable applicable
+evidence. Missing evidence unrelated to a calculation does not suppress its
+established hard finding: with all governing parameters applicable, an R1 range
+overload remains HARD when only the R2 rating evidence is absent, and the
+converse holds for R2. Independent nominal and COUT hard findings are always
+preserved, even with incomplete envelope coverage.
+
+`tolerance_pct` is never converted into bounds. If a stored R1 tolerance
+disagrees with explicit bounds about the same nominal, or a fixed R2 carries a
+nonzero tolerance, the envelope reports an inconsistency and withholds the
+affected range qualification.
+
+Exact arithmetic uses the same interpretation as the nominal rule: stored
+binary64 quantities are read through their shortest decimal representation as
+exact rationals. Evaluation covers both R1 endpoints and the interior
+stationary point `R1 = R2` when it lies strictly inside the interval; R2's
+strictly decreasing power is evaluated at the lower R1 bound. Comparisons are
+exact with no epsilon, so equality to a limit is not an overload. The report
+keeps the ordinary nominal `LinterResult` unchanged and separately labeled.
+`declared` echoes the validated request with explicit units, exact interval
+endpoints (both null for absent bounds, equal for an explicit point),
+applicability, dependency roles and per-quantity sources; a declaration is
+never presented as a qualification. `interval_qualified` states whether that
+declared R1 interval was accepted as the evaluated electrical model, and
+`tolerance_consultations` records each legacy `tolerance_pct` field consulted
+with its exact value and disposition without ever converting it into bounds.
+R1's tolerance is compared only against explicit bounds; R2's is compared
+against the required fixed-value model even when its bounds are absent or
+invalid, so a consistent tolerance check never implies a qualified interval.
+Per resistor the report adds `rating_qualified`, evaluation completeness, the
+bounded maximum, the complete limiting combination (`r1_ohms`, `r2_ohms`,
+`vin_v`), the applicable limit, the signed margin (`limit - maximum`, negative
+on overload), governing fact paths (calculation provenance for a qualified
+maximum, plus rating evidence only when the rating comparison is qualified), and
+unsupported evidence paths. Every
+exact value uses canonical reduced fraction text. Declared request, parameter,
+rating, topology and connectivity sources are reported as declarations, never
+as authenticated retrieval.
+
+Exact rational rendering and parsing use `Decimal` integer conversion and
+fixed-point formatting, so they depend on neither the interpreter's
+integer-string conversion limit nor the caller's decimal context, precision,
+rounding, exponent limits or traps. The interpreter limit is never changed.
+The primary status aggregates nominal and bounded findings with the
+established precedence. `AUTO_PASS` still does not establish design safety or
+physical acceptance.
+
+For the synthetic 12 V case with R2 fixed at 1000 ohms and R1 bounded from 900
+to 1100 ohms, R1 dissipates 12960/361 mW at 900 ohms, 1760/49 mW at 1100 ohms,
+and 36 mW at the interior maximum R1 = 1000 ohms. A 0.03595 W limit therefore
+passes nominally and at both endpoints but fails over the interval with a
+signed margin of -1/20000 W (-0.05 mW). Endpoint arithmetic alone is not an
+extrema proof. The relations follow Scherz and Monk, *Practical Electronics for
+Inventors*, fourth edition, §2.12.3, Fig. 2.43, printed pp. 55–57 / PDF pp.
+84–86. The independent technical review verified the actual fourth-edition PDF
+(SHA-256 `2104120c…`); this implementation session did not have that private
+reference available, so it records the reviewed locator and relies on
+independent exact arithmetic rather than claiming personal inspection. The
+model is the ideal unloaded DC series divider: it does not cover a loaded tap,
+temperature, transients, probabilistic tolerance distributions or correlated
+parameters, and supplied ratings are not authenticated part specifications.
+
+Canonical request bytes are compact sorted UTF-8 JSON of the complete validated
+request, prefixed with `circuit-ci:divider-envelope-request:v1` and one LF.
+`envelope_request_identity` is `sha256:envelope-request:v1:` plus the SHA-256
+hex digest. Caller labels and timestamps are absent, so equivalent numeric
+spellings and omitted/default values share an identity, while material scope,
+source, unit, bound, applicability or dependency changes do not.
+
 ## Scoped rule evidence and status semantics
 
 The v1 PSU path reports pack version 0.0.2; the v1 op-amp and v2 PSU paths report version 0.0.3. Evaluation is conditional on validated
@@ -327,8 +445,10 @@ not a new state or report schema.
 [Issue #3](https://github.com/bio-comp/circuit-ci/issues/3) owns the broader
 pin/net connectivity, provenance, applicability and operating envelopes,
 and applied-edit verification contract. The bounded v2 PSU slice adds the
-specific typed connectivity and edits above; general applicability, operating
-envelopes, edit types and EDA integration remain unimplemented.
+specific typed connectivity and edits above; the bounded envelope request above
+adds one R1 interval with fixed R2/Vin as a library API. General applicability,
+multi-parameter envelopes, machine-report/gate integration and EDA integration
+remain unimplemented.
 The scoped declarations above are a limited interface, not a replacement
 for that contract. A passed check does not establish physical acceptance.
 

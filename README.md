@@ -21,6 +21,10 @@ Both packs explicitly reject any non-None legacy `ProposedChange`. The bounded v
   timezone-aware audit timestamps and a deterministic content identity
 - Opt-in v2 PSU state, validated pin/net connectivity and a separate content identity
 - Closed v1 change plans, explicit edit records and separately bound before/after evaluations
+- A strict bounded divider operating-envelope request bound to the v2 state
+  identity, with exact rational maxima, limits and signed margins,
+  declared-versus-qualified report state and scoped provenance (library API
+  only; the CLI remains nominal)
 - Experimental PSU and op-amp rule packs (not physically qualified)
 - Typer `cci` and `circuitci` CLI entry points
 - Four legacy examples plus deterministic conditional-rule regressions

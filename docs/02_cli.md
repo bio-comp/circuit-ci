@@ -66,6 +66,16 @@ integer-string conversion limit; the reporter does not modify that limit.
 It describes the nominal calculation and conveys no measured precision
 or physical design approval. See the [calculation contract](01_architecture.md).
 
+### Nominal CLI only
+
+Both installed aliases continue to evaluate the nominal PSU rules. No CLI
+argument consumes the bounded operating-envelope request in
+`circuit_ci.packs.psu.envelope`, and `tolerance_pct` remains unevaluated: it is
+never silently converted into a range. Calling `evaluate_divider_envelope` is a
+separate Python library operation. Machine-readable report and `--gate`
+integration for range results remains in the #12B slice of
+[issue #12](https://github.com/bio-comp/circuit-ci/issues/12).
+
 ### Output-file contract
 
 For ordinary and paired reports, `--out PATH` accepts a new report file or

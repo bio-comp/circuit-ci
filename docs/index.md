@@ -10,7 +10,7 @@ The current foundation provides strict versioned circuit-state ingress, derived
 state content identity and result models,
 experimental PSU and op-amp rule packs, the `cci` and `circuitci` JSON
 reporters, four legacy golden examples and scoped rule regression tests. The opt-in
-v2 PSU profile supports typed connectivity and bounded R1/R2 edits with separate before/after verdicts. The development environment uses
+v2 PSU profile supports typed connectivity and bounded R1/R2 edits with separate before/after verdicts. The bounded operating-envelope library API evaluates one declared R1 interval against fixed R2 and Vin without changing the nominal CLI. The development environment uses
 uv, Ruff, mypy, pytest with branch coverage, and prek.
 
 Start with the [CLI reference](02_cli.md) and the
