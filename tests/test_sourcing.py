@@ -1,8 +1,9 @@
 """Independent controls for bounded offline sourcing-evidence qualification.
 
-Every fixture is synthetic. No test contacts a supplier, reads real inventory or
-claims that a part is orderable. Expected values are specified independently of
-the production evaluation helpers.
+Fixtures are either deliberately invented synthetic data or frozen historical
+reference declarations, and each test says which. No test contacts a supplier,
+reads real inventory or claims that a part is orderable. Expected values are
+specified independently of the production evaluation helpers.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from circuit_ci.core.sourcing import (
     PartKeyV1,
     SearchObservationV1,
     SourcingInputError,
+    SourcingReportV1,
     SourcingRequestV1,
     SupplyEvidenceV1,
     evaluate_sourcing,
@@ -898,6 +900,14 @@ def test_empty_filtered_search_does_not_establish_zero_stock():
 
 
 TE_PART = {"manufacturer": "TE Connectivity", "mpn": "2309407-1"}
+TE_SPEC = {
+    "contact_count": 260,
+    "pitch_um": 500,
+    "profile_um": 4000,
+    "orientation": "STANDARD_TOP",
+    "mounting": "SMT",
+}
+TE_ISSUE_LOCATOR = "https://github.com/bio-comp/circuit-ci/issues/7"
 
 
 def te_request_payload(**overrides: object) -> dict[str, object]:
@@ -906,18 +916,134 @@ def te_request_payload(**overrides: object) -> dict[str, object]:
             requirement=requirement_payload(part=TE_PART),
             uncovered_qty=3,
         ),
-        specification={
-            "contact_count": 260,
-            "pitch_um": 500,
-            "profile_um": 4000,
-            "orientation": "STANDARD_TOP",
-            "mounting": "SMT",
-        },
+        specification=dict(TE_SPEC),
         target_supplier="LCSC",
         target_sku="C592559",
         target_packaging="CUT_TAPE",
         **overrides,
     )
+
+
+def te_document_payload(**overrides: object) -> dict[str, object]:
+    """Frozen declaration of the historically inspected TE drawing.
+
+    Not a retrieval: the document facts are the technical director's retained
+    reference evidence, and the declared download/verification fields model
+    that historical record only.
+    """
+    payload: dict[str, object] = {
+        "part": dict(TE_PART),
+        "source_kind": "PINNED_MANUFACTURER",
+        "source_locator": "https://www.te.com/en/product-2309407-1.html",
+        "document_id": "ENG_CD_2309407_5.pdf",
+        "document_revision": "5",
+        "document_section": "sheets 1-3, including recommended top footprint on sheet 2",
+        "download_success": True,
+        "content_verification": "APPLICABLE",
+        "specification": dict(TE_SPEC),
+    }
+    payload.update(overrides)
+    return payload
+
+
+_UNSET_DOCUMENT = object()
+
+
+def te_observation_payload(
+    document: object = _UNSET_DOCUMENT,
+    **overrides: object,
+) -> dict[str, object]:
+    """Frozen December 22 catalog observation with an optional document record."""
+    document_payload = te_document_payload() if document is _UNSET_DOCUMENT else document
+    candidate = candidate_payload(
+        part=TE_PART,
+        supplier="LCSC",
+        sku="C592559",
+        packaging=None,
+        document=None,  # type: ignore[arg-type]
+        supply=None,
+    )
+    candidate["document"] = document_payload
+    payload: dict[str, object] = {
+        "observation_version": "v1",
+        "requirement_id": "fixture-connector",
+        "query_part": TE_PART,
+        "provider": "PCB Parts MCP",
+        "source_locator": TE_ISSUE_LOCATOR,
+        "source_kind": "CATALOG_SNAPSHOT",
+        "snapshot_as_of": "2026-12-21T12:03:32Z",
+        "observed_at": None,
+        "requested_min_stock": 0,
+        "applied_min_stock": 10,
+        "coverage": "LIMITED",
+        "warnings": ["catalog coverage limited"],
+        "diagnostics_complete": None,
+        "diagnostic_reason": None,
+        "outcome": "RESULTS",
+        "candidates": [candidate],
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_r1_historical_manufacturer_document_control():
+    # Frozen historical references, not a new retrieval or current quote.
+    report = run(te_request_payload(), te_observation_payload())
+    result = only_candidate(report)
+    assert result.identity.status == "PASS"
+    assert result.document.status == "PASS"
+    assert result.specification.status == "PASS"
+    assert result.variant.status == "HOLD"
+    assert result.search_coverage.status == "HOLD"
+    assert result.quantity.status == "HOLD"
+    assert result.delivery.status == "HOLD"
+    assert result.landed_cost.status == "HOLD"
+    assert result.landed_cost_minor is None
+    assert result.disposition == "HOLD"
+    assert result.physical_fit == "UNVERIFIED"
+    assert report.live_procurement_qualified is False
+
+
+@pytest.mark.parametrize(
+    "document,expected_document,expected_specification",
+    [
+        # Deliberately modified negative controls, not historical facts.
+        (
+            te_document_payload(part={"manufacturer": "TE Connectivity", "mpn": "2309407-2"}),
+            "FAIL",
+            "HOLD",
+        ),
+        (
+            te_document_payload(specification={**TE_SPEC, "orientation": "REVERSE_BOTTOM"}),
+            "PASS",
+            "FAIL",
+        ),
+        (
+            te_document_payload(specification={**TE_SPEC, "pitch_um": None}),
+            "PASS",
+            "HOLD",
+        ),
+        (None, "HOLD", "HOLD"),
+    ],
+)
+def test_r1_historical_document_negative_controls(
+    document: object,
+    expected_document: str,
+    expected_specification: str,
+) -> None:
+    report = run(te_request_payload(), te_observation_payload(document=document))
+    result = only_candidate(report)
+    assert result.document.status == expected_document
+    assert result.specification.status == expected_specification
+    if expected_document == "FAIL":
+        assert_reason(result.document, "DOCUMENT_WRONG")
+        assert_reason(result.specification, "APPLICABLE_SPEC_REQUIRED")
+    elif expected_document == "HOLD":
+        assert_reason(result.document, "DOCUMENT_MISSING")
+    elif expected_specification == "FAIL":
+        assert_reason(result.specification, "SPECIFICATION_MISMATCH")
+    else:
+        assert_reason(result.specification, "SPECIFICATION_INCOMPLETE")
 
 
 def test_historical_catalog_fixture_cannot_qualify_live_supply():
@@ -934,6 +1060,7 @@ def test_historical_catalog_fixture_cannot_qualify_live_supply():
         requirement_id="fixture-connector",
         query_part=TE_PART,
         provider="PCB Parts MCP",
+        source_locator=TE_ISSUE_LOCATOR,
         source_kind="CATALOG_SNAPSHOT",
         snapshot_as_of="2026-12-21T12:03:32Z",
         observed_at=None,
@@ -968,6 +1095,7 @@ def test_historical_empty_search_preserves_incomplete_diagnostics():
         requirement_id="fixture-connector",
         query_part=TE_PART,
         provider="PCB Parts MCP",
+        source_locator=TE_ISSUE_LOCATOR,
         source_kind="CATALOG_SNAPSHOT",
         snapshot_as_of="2026-12-21T12:03:32Z",
         observed_at=None,
@@ -1613,3 +1741,275 @@ def test_report_rejects_inconsistent_projection():
     payload["candidate_results"] = [payload["candidate_results"][0]] * 2
     with pytest.raises(ValidationError):
         SourcingReportV1.model_validate(payload)
+
+
+# ---------------------------------------------------------------------------
+# R1 corrections
+# ---------------------------------------------------------------------------
+
+
+def test_r1_report_semantic_validation_accepts_genuine_reports():
+    report = run()
+    assert SourcingReportV1.model_validate(report.model_dump()) == report
+    assert SourcingReportV1.model_validate_json(report.model_dump_json()) == report
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda payload: payload["observation"].__setitem__("source_kind", "CATALOG_SNAPSHOT"),
+        lambda payload: payload["observation"].__setitem__("requirement_id", "other-requirement"),
+        lambda payload: payload["observation"]["query_part"].__setitem__("mpn", "FIXTURE-260-AX"),
+        lambda payload: payload["request"].__setitem__("ttl_seconds", 1),
+        lambda payload: payload["candidate_results"][0].__setitem__("landed_cost_minor", 1),
+        lambda payload: payload["candidate_results"][0].__setitem__(
+            "identity", {"status": "HOLD", "reason_codes": ["PART_IDENTITY_MISMATCH"]}
+        ),
+        lambda payload: payload["candidate_results"][0].__setitem__(
+            "quantity", {"status": "HOLD", "reason_codes": ["QUANTITY_EVIDENCE_UNKNOWN"]}
+        ),
+        lambda payload: payload["candidate_results"][0].__setitem__(
+            "variant", {"status": "HOLD", "reason_codes": ["VARIANT_UNKNOWN"]}
+        ),
+        lambda payload: payload["candidate_results"][0].__setitem__(
+            "identity", {"status": "PASS", "reason_codes": ["STALE_EVIDENCE"]}
+        ),
+        lambda payload: payload["candidate_results"][0].__setitem__("disposition", "HOLD"),
+    ],
+)
+def test_r1_report_semantic_validation_rejects_tampering(mutate) -> None:
+    payload = run().model_dump()
+    mutate(payload)
+    with pytest.raises(ValidationError):
+        SourcingReportV1.model_validate(payload)
+
+
+def test_r1_report_semantic_validation_preserves_valid_outcomes():
+    hold = run(observation=observation_payload(source_kind="CATALOG_SNAPSHOT"))
+    fail = run(
+        observation=observation_payload(
+            candidates=[candidate_payload(sku="OTHER-CT", supply=supply_payload(sku="OTHER-CT"))]
+        )
+    )
+    empty = run(observation=observation_payload(candidates=[], outcome="EMPTY"))
+    assert hold.candidate_results[0].disposition == "HOLD"
+    assert fail.candidate_results[0].disposition == "OFFLINE_FAIL"
+    assert empty.candidate_results == []
+    for report in (hold, fail, empty):
+        assert SourcingReportV1.model_validate(report.model_dump()) == report
+        assert SourcingReportV1.model_validate_json(report.model_dump_json()) == report
+
+
+@pytest.mark.parametrize("document_revision", [None, "fixture-r1", "fixture-rev-A"])
+def test_r1_required_physical_revision_holds_the_variant_axis(
+    document_revision: str | None,
+) -> None:
+    request = request_payload(
+        gap=gap_payload(requirement=requirement_payload(required_revision="fixture-rev-A"))
+    )
+    document = (
+        document_payload()
+        if document_revision is None
+        else document_payload(document_revision=document_revision)
+    )
+    report = run(request, observation_payload(candidates=[candidate_payload(document=document)]))
+    candidate = only_candidate(report)
+    assert candidate.variant.status == "HOLD"
+    assert_reason(candidate.variant, "REVISION_EVIDENCE_REQUIRED")
+    assert candidate.disposition == "HOLD"
+
+
+def test_r1_required_physical_revision_keeps_a_known_variant_mismatch_failing():
+    request = request_payload(
+        gap=gap_payload(requirement=requirement_payload(required_revision="fixture-rev-A"))
+    )
+    observation = observation_payload(
+        candidates=[candidate_payload(sku="OTHER-CT", supply=supply_payload(sku="OTHER-CT"))]
+    )
+    candidate = only_candidate(run(request, observation))
+    assert candidate.variant.status == "FAIL"
+    assert_reason(candidate.variant, "VARIANT_MISMATCH")
+
+
+def test_r1_absent_required_revision_still_qualifies():
+    candidate = only_candidate(run())
+    assert candidate.variant.status == "PASS"
+    assert candidate.disposition == "FIXTURE_QUALIFIED"
+
+
+@pytest.mark.parametrize(
+    "delivery_by,expected_status,expected_reason",
+    [
+        ("2026-12-22T12:00:00Z", "PASS", None),
+        ("2026-12-22T11:59:59.999999Z", "HOLD", "DELIVERY_DATE_IN_PAST"),
+        ("2026-12-23T12:00:00Z", "PASS", None),
+        ("2026-12-24T12:00:00Z", "PASS", None),
+        ("2026-12-24T12:00:00.000001Z", "FAIL", "DELIVERY_TOO_LATE"),
+    ],
+)
+def test_r1_delivery_temporal_bounds(
+    delivery_by: str,
+    expected_status: str,
+    expected_reason: str | None,
+) -> None:
+    report = run(
+        observation=observation_payload(
+            candidates=[candidate_payload(supply=supply_payload(delivery_by=delivery_by))]
+        )
+    )
+    candidate = only_candidate(report)
+    assert candidate.delivery.status == expected_status
+    if expected_reason is not None:
+        assert_reason(candidate.delivery, expected_reason)
+
+
+def test_r1_cost_requires_a_matching_known_region():
+    report = run(
+        observation=observation_payload(
+            candidates=[candidate_payload(supply=supply_payload(region="CA"))]
+        )
+    )
+    candidate = only_candidate(report)
+    assert candidate.landed_cost.status == "HOLD"
+    assert_reason(candidate.landed_cost, "REGION_MISMATCH")
+    assert candidate.extended_item_cost_minor is None
+    assert candidate.landed_cost_minor is None
+    assert candidate.delivery.status == "FAIL"
+    assert_reason(candidate.delivery, "REGION_MISMATCH")
+
+
+def test_r1_cost_requires_a_known_region():
+    report = run(
+        observation=observation_payload(
+            candidates=[candidate_payload(supply=supply_payload(region=None))]
+        )
+    )
+    candidate = only_candidate(report)
+    assert candidate.landed_cost.status == "HOLD"
+    assert_reason(candidate.landed_cost, "REGION_UNKNOWN")
+    assert candidate.extended_item_cost_minor is None
+    assert candidate.landed_cost_minor is None
+    assert candidate.delivery.status == "HOLD"
+    assert_reason(candidate.delivery, "REGION_UNKNOWN")
+
+
+def test_r1_cost_passes_with_matching_region_despite_quantity_failure():
+    report = run(
+        observation=observation_payload(
+            candidates=[candidate_payload(supply=supply_payload(available_qty=0))]
+        )
+    )
+    candidate = only_candidate(report)
+    assert candidate.quantity.status == "FAIL"
+    assert candidate.landed_cost.status == "PASS"
+    assert candidate.extended_item_cost_minor == 700
+    assert candidate.landed_cost_minor == 1300
+
+
+def test_r1_cost_remains_independent_of_stale_stock():
+    report = run(
+        observation=observation_payload(
+            candidates=[candidate_payload(supply=supply_payload(data_as_of="2026-12-22T09:00:00Z"))]
+        )
+    )
+    candidate = only_candidate(report)
+    assert candidate.quantity.status == "HOLD"
+    assert candidate.landed_cost.status == "PASS"
+    assert candidate.extended_item_cost_minor == 700
+    assert candidate.landed_cost_minor == 1300
+
+
+def test_r1_large_ttl_does_not_overflow():
+    report = run(request=request_payload(ttl_seconds=10**20))
+    candidate = only_candidate(report)
+    assert candidate.freshness.status == "PASS"
+    assert candidate.disposition == "FIXTURE_QUALIFIED"
+
+
+@pytest.mark.parametrize("field", ["data_as_of", "price_as_of"])
+def test_r1_ttl_boundary_plus_one_microsecond_is_stale(field: str) -> None:
+    report = run(
+        observation=observation_payload(
+            candidates=[
+                candidate_payload(supply=supply_payload(**{field: "2026-12-22T09:59:59.999999Z"}))
+            ]
+        )
+    )
+    candidate = only_candidate(report)
+    assert candidate.freshness.status == "HOLD"
+    assert_reason(candidate.freshness, "STALE_EVIDENCE")
+
+
+def test_r1_future_receipt_timestamp_remains_invalid_order():
+    report = run(
+        observation=observation_payload(
+            candidates=[
+                candidate_payload(supply=supply_payload(observed_at="2026-12-22T12:00:01Z"))
+            ]
+        )
+    )
+    candidate = only_candidate(report)
+    assert candidate.freshness.status == "HOLD"
+    assert_reason(candidate.freshness, "INVALID_TIME_ORDER")
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("document_id", " fixture-doc"),
+        ("document_id", "fixture-doc "),
+        ("document_revision", " fixture-r1"),
+        ("document_revision", "fixture-r1 "),
+    ],
+)
+def test_r1_document_identifiers_reject_padding(field: str, value: str) -> None:
+    with pytest.raises(ValidationError):
+        SearchObservationV1.model_validate(
+            observation_payload(
+                candidates=[candidate_payload(document=document_payload(**{field: value}))]
+            )
+        )
+
+
+@pytest.mark.parametrize("variant_overrides", [{"sku": "OTHER-CT"}, {"packaging": "REEL"}])
+def test_r1_required_revision_retains_each_known_variant_mismatch(
+    variant_overrides: dict[str, object],
+) -> None:
+    request = request_payload(
+        gap=gap_payload(requirement=requirement_payload(required_revision="fixture-rev-A"))
+    )
+    observation = observation_payload(
+        candidates=[
+            candidate_payload(
+                **variant_overrides,
+                supply=supply_payload(**variant_overrides),
+            )
+        ]
+    )
+    candidate = only_candidate(run(request, observation))
+    assert candidate.variant.status == "FAIL"
+    assert_reason(candidate.variant, "VARIANT_MISMATCH")
+
+
+@pytest.mark.parametrize("field", ["data_as_of", "price_as_of"])
+def test_r1_ttl_exact_boundary_passes_for_both_freshness_components(field: str) -> None:
+    report = run(
+        observation=observation_payload(
+            candidates=[candidate_payload(supply=supply_payload(**{field: "2026-12-22T10:00:00Z"}))]
+        )
+    )
+    candidate = only_candidate(report)
+    assert candidate.freshness.status == "PASS"
+    assert candidate.disposition == "FIXTURE_QUALIFIED"
+
+
+@pytest.mark.parametrize("field", ["data_as_of", "price_as_of"])
+def test_r1_missing_timestamp_is_unknown_for_both_freshness_components(field: str) -> None:
+    report = run(
+        observation=observation_payload(
+            candidates=[candidate_payload(supply=supply_payload(**{field: None}))]
+        )
+    )
+    candidate = only_candidate(report)
+    assert candidate.freshness.status == "HOLD"
+    assert_reason(candidate.freshness, "FRESHNESS_UNKNOWN")

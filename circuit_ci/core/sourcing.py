@@ -11,7 +11,7 @@ supplied fixture, never that a real offer is orderable or that a design is safe.
 from __future__ import annotations
 
 import re
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Annotated, Literal, Self
 
 from pydantic import AfterValidator, Field, model_validator
@@ -71,6 +71,7 @@ ReasonCode = Literal[
     "VARIANT_MISMATCH",
     "VARIANT_UNKNOWN",
     "IDENTITY_REQUIRED",
+    "REVISION_EVIDENCE_REQUIRED",
     "DOCUMENT_MISSING",
     "DOCUMENT_WRONG",
     "DOCUMENT_UNVERIFIED",
@@ -101,6 +102,7 @@ ReasonCode = Literal[
     "REGION_MISMATCH",
     "REGION_UNKNOWN",
     "DELIVERY_UNVERIFIED",
+    "DELIVERY_DATE_IN_PAST",
     "DELIVERY_TOO_LATE",
     "CURRENCY_MISMATCH",
     "CURRENCY_UNSUPPORTED",
@@ -144,7 +146,7 @@ class ConnectorSpecV1(StrictStateModel):
 class InventoryRequirementV1(StrictStateModel):
     requirement_id: ExactIdentifier
     part: PartKeyV1
-    required_revision: NonblankText | None
+    required_revision: ExactIdentifier | None
     required_qty: PositiveInt
     spare_qty: NonnegativeInt
 
@@ -154,7 +156,7 @@ class InventoryUnitV1(StrictStateModel):
 
     unit_id: ExactIdentifier
     part: PartKeyV1
-    revision: NonblankText | None
+    revision: ExactIdentifier | None
     ownership: Ownership
     condition_verified: bool
     available: bool
@@ -184,8 +186,8 @@ class DocumentEvidenceV1(StrictStateModel):
     part: PartKeyV1
     source_kind: DocumentSourceKind
     source_locator: NonblankText
-    document_id: NonblankText
-    document_revision: NonblankText | None
+    document_id: ExactIdentifier
+    document_revision: ExactIdentifier | None
     document_section: NonblankText
     download_success: bool
     content_verification: ContentVerification
@@ -359,6 +361,14 @@ class SourcingReportV1(StrictStateModel):
         observed_ids = {candidate.candidate_id for candidate in self.observation.candidates}
         if set(result_ids) != observed_ids:
             raise ValueError("candidate results must cover exactly the observation candidates")
+        expected_results = _candidate_results(self.request, self.observation)
+        if len(expected_results) != len(self.candidate_results):
+            raise ValueError("candidate result count does not match independent evaluation")
+        for index, (supplied, expected) in enumerate(
+            zip(self.candidate_results, expected_results, strict=True)
+        ):
+            if supplied != expected:
+                raise ValueError(f"candidate result {index} does not match independent evaluation")
         return self
 
 
@@ -374,6 +384,10 @@ def compute_inventory_gaps(
     revision, and has not already been allocated. This is a fixture mechanism,
     not an optimal allocation policy, and it reserves no real inventory.
     """
+    if not isinstance(requirements, list):
+        raise SourcingInputError("inventory requirements must be a list")
+    if not isinstance(units, list):
+        raise SourcingInputError("inventory units must be a list")
     validated_requirements = [
         InventoryRequirementV1.model_validate(requirement) for requirement in requirements
     ]
@@ -435,26 +449,35 @@ def evaluate_sourcing(
     """
     validated_request = SourcingRequestV1.model_validate(request)
     validated_observation = SearchObservationV1.model_validate(observation)
-    requirement = validated_request.gap.requirement
-    if validated_observation.requirement_id != requirement.requirement_id:
-        raise SourcingInputError("observation is bound to a different requirement")
-    if validated_observation.query_part != requirement.part:
-        raise SourcingInputError("observation query part does not match the requirement")
-    for candidate in validated_observation.candidates:
-        _require_candidate_binding(candidate)
-
-    results = [
-        _evaluate_candidate(validated_request, validated_observation, candidate)
-        for candidate in sorted(
-            validated_observation.candidates, key=lambda item: item.candidate_id
-        )
-    ]
     return SourcingReportV1(
         request=validated_request,
         observation=validated_observation,
         search_outcome=validated_observation.outcome,
-        candidate_results=results,
+        candidate_results=_candidate_results(validated_request, validated_observation),
     )
+
+
+def _candidate_results(
+    request: SourcingRequestV1,
+    observation: SearchObservationV1,
+) -> list[CandidateResultV1]:
+    """Derive the complete deterministic result list for validated inputs.
+
+    Shared by public evaluation and the report's semantic validator so a
+    supplied result list can never disagree with its own request/observation
+    binding, candidate evidence or axis evaluation.
+    """
+    requirement = request.gap.requirement
+    if observation.requirement_id != requirement.requirement_id:
+        raise SourcingInputError("observation is bound to a different requirement")
+    if observation.query_part != requirement.part:
+        raise SourcingInputError("observation query part does not match the requirement")
+    for candidate in observation.candidates:
+        _require_candidate_binding(candidate)
+    return [
+        _evaluate_candidate(request, observation, candidate)
+        for candidate in sorted(observation.candidates, key=lambda item: item.candidate_id)
+    ]
 
 
 def _require_candidate_binding(candidate: CandidateV1) -> None:
@@ -513,6 +536,8 @@ def _variant_axis(
         return _holding("VARIANT_UNKNOWN")
     if identity.status != "PASS":
         return _holding("IDENTITY_REQUIRED")
+    if request.gap.requirement.required_revision is not None:
+        return _holding("REVISION_EVIDENCE_REQUIRED")
     return _passing()
 
 
@@ -592,7 +617,9 @@ def _freshness_component(
         return _holding("FRESHNESS_UNKNOWN")
     if source > evaluated_at or observed_at > evaluated_at or source > observed_at:
         return _holding("INVALID_TIME_ORDER")
-    if evaluated_at - source > timedelta(seconds=ttl_seconds):
+    age = evaluated_at - source
+    age_microseconds = (age.days * 86400 + age.seconds) * 1_000_000 + age.microseconds
+    if age_microseconds > ttl_seconds * 1_000_000:
         return _holding("STALE_EVIDENCE")
     return _passing()
 
@@ -703,6 +730,8 @@ def _delivery_axis(
         return _holding("DELIVERY_UNVERIFIED")
     if supply.delivery_basis != "DATED_ON_HAND" or supply.delivery_by is None:
         return _holding("DELIVERY_UNVERIFIED")
+    if supply.delivery_by < request.evaluated_at:
+        return _holding("DELIVERY_DATE_IN_PAST")
     if supply.delivery_by > request.required_by:
         return _failing("DELIVERY_TOO_LATE")
     return _passing()
@@ -718,6 +747,10 @@ def _landed_cost_axis(
     supply = candidate.supply
     if supply is None:
         return _holding("QUALIFIED_PRICE_REQUIRED")
+    if supply.region is None:
+        return _holding("REGION_UNKNOWN")
+    if supply.region != request.region:
+        return _holding("REGION_MISMATCH")
     if supply.currency is not None and supply.currency != request.currency:
         return _holding("CURRENCY_MISMATCH")
     if supply.currency is None or request.currency != "USD":

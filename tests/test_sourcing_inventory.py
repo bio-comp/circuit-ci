@@ -333,3 +333,77 @@ def test_explicit_local_randomness_does_not_influence_allocation() -> None:
 def test_gap_is_a_strict_state_model() -> None:
     assert issubclass(InventoryGapV1, StrictStateModel)
     assert InventoryGapV1.model_config["extra"] == "forbid"
+
+
+# ---------------------------------------------------------------------------
+# R1 corrections
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("required_revision", " fixture-rev-A"),
+        ("required_revision", "fixture-rev-A "),
+    ],
+)
+def test_r1_requirement_revision_rejects_padding(field: str, value: str) -> None:
+    raw = requirement().model_dump()
+    raw[field] = value
+    with pytest.raises(ValidationError):
+        InventoryRequirementV1.model_validate(raw)
+
+
+@pytest.mark.parametrize("value", [" fixture-rev-A", "fixture-rev-A "])
+def test_r1_unit_revision_rejects_padding(value: str) -> None:
+    raw = unit().model_dump()
+    raw["revision"] = value
+    with pytest.raises(ValidationError):
+        InventoryUnitV1.model_validate(raw)
+
+
+def test_r1_matching_padded_revisions_cannot_allocate_a_stock_unit():
+    requirement_record = requirement()
+    unit_record = unit()
+    object.__setattr__(requirement_record, "required_revision", " fixture-rev-A")
+    object.__setattr__(unit_record, "revision", " fixture-rev-A")
+    with pytest.raises(ValidationError):
+        compute_inventory_gaps([requirement_record], [unit_record])
+
+
+def test_r1_bypass_constructed_revision_is_rejected_at_the_public_boundary():
+    unit_record = unit()
+    object.__setattr__(unit_record, "revision", " fixture-rev-A")
+    with pytest.raises(ValidationError):
+        compute_inventory_gaps([requirement()], [unit_record])
+
+
+@pytest.mark.parametrize(
+    "unsupported",
+    [
+        {},
+        ("unit-1",),
+        "unit-1",
+        iter(["unit-1"]),
+        None,
+        7,
+    ],
+)
+def test_r1_inventory_collections_must_be_lists(unsupported: object) -> None:
+    with pytest.raises(SourcingInputError):
+        compute_inventory_gaps(unsupported, [])  # type: ignore[arg-type]
+    with pytest.raises(SourcingInputError):
+        compute_inventory_gaps([], unsupported)  # type: ignore[arg-type]
+
+
+def test_r1_two_empty_lists_still_return_no_gaps():
+    assert compute_inventory_gaps([], []) == []
+
+
+def test_r1_exact_revision_inventory_reuse_continues():
+    gaps = compute_inventory_gaps(
+        [requirement(required_revision="fixture-rev-A")],
+        [unit(revision="fixture-rev-A")],
+    )
+    assert gaps[0].uncovered_qty == 0
+    assert gaps[0].allocated_unit_ids == ["unit-1"]

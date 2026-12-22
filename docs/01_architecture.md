@@ -339,6 +339,14 @@ integers, naive timestamps and padded or empty identifiers are rejected before
 a report exists. Structural inconsistency raises `SourcingInputError` or a
 validation error and returns no report.
 
+The report's after-validator rederives the complete candidate result list from
+its validated request and observation through the same private helper used by
+`evaluate_sourcing()`, then compares every supplied field. A tampered axis
+status, reason code, identity, quantity, source locator, monetary total,
+disposition or physical-fit state is a validation error, never silently
+repaired. This is internal semantic consistency, not source authenticity: it
+does not verify that caller-supplied evidence is true.
+
 The first supported profile is a connector whose required attributes are
 contact count, pitch in micrometres, profile in micrometres, orientation
 (`STANDARD_TOP` / `REVERSE_BOTTOM`) and mounting (`SMT` / `THROUGH_HOLE`).
@@ -361,34 +369,54 @@ Notable semantics: MPN, manufacturer, supplier and SKU identity are exact,
 never prefix-matched or case-folded. A successful download alone does not pass
 document evidence; a wrong subject or `WRONG` verification fails it, while a
 missing revision or `UNVERIFIED` content withholds it. A known specification
-mismatch survives another unknown attribute. Stock and price freshness are
-evaluated separately from `data_as_of` and `price_as_of` against `observed_at`,
-`evaluated_at` and an inclusive TTL; refreshing the receipt time does not
-refresh older data. Quantity checks apply only to an identity- and
-variant-matched synthetic-direct record with fresh stock, and require the
-proposed order to cover the uncovered quantity, MOQ, order increment and
-available stock. Delivery qualifies only dated on-hand evidence in the exact
-request region; generic lead time and inbound stock do not. Landed cost uses
-integer minor units, requires every monetary component and the proposed
-quantity, evaluates only USD, and performs no conversion or inference of a
-missing charge to zero. A conditional cost may pass while an independent
-quantity axis fails, without implying orderability.
+mismatch survives another unknown attribute. A requested physical revision
+cannot be established by this schema: once the other variant fields match, the
+variant axis is `HOLD` with `REVISION_EVIDENCE_REQUIRED`, and a document
+revision is never substituted for a component revision. Stock and price
+freshness are evaluated separately from `data_as_of` and `price_as_of` against
+`observed_at`, `evaluated_at` and an inclusive TTL using exact integer
+microseconds; refreshing the receipt time does not refresh older data, and a
+very large accepted TTL cannot overflow. Quantity checks apply only to an
+identity- and variant-matched synthetic-direct record with fresh stock, and
+require the proposed order to cover the uncovered quantity, MOQ, order
+increment and available stock. Delivery qualifies only dated on-hand evidence
+in the exact request region; generic lead time and inbound stock do not.
+Delivery earlier than `evaluated_at` is `HOLD` with `DELIVERY_DATE_IN_PAST`,
+equality with either `evaluated_at` or `required_by` passes, and a later date
+fails with `DELIVERY_TOO_LATE`. Landed cost uses integer minor units, requires
+every monetary component and the proposed quantity, evaluates only USD, and
+performs no conversion or inference of a missing charge to zero. A known
+supplier region must also match the request or cost is `HOLD` with
+`REGION_UNKNOWN`/`REGION_MISMATCH` and no totals. A conditional cost may pass
+while an independent quantity axis fails, without implying orderability.
 
 `compute_inventory_gaps()` is a deliberately minimal reuse fixture: it
 allocates only owned, available, condition- and revision-verified units with a
 known revision and exact manufacturer/MPN (and requested revision), in sorted
-requirement and unit order, never reusing a unit. It is not an optimal
-allocation policy, does not reserve real inventory and is not the completed
-[#17](https://github.com/bio-comp/circuit-ci/issues/17) solution. A zero gap is
-rejected by `SourcingRequestV1`.
+requirement and unit order, never reusing a unit. Both collection arguments
+must be actual lists; mappings, tuples, strings, generators and `None` are
+rejected with `SourcingInputError` before any record is read, and revision
+identifiers use the same exact nonblank domain as other identifiers. It is not
+an optimal allocation policy, does not reserve real inventory and is not the
+completed [#17](https://github.com/bio-comp/circuit-ci/issues/17) solution. A
+zero gap is rejected by `SourcingRequestV1`.
 
-The synthetic acceptance fixture uses an invented 260-contact manufacturer,
+The acceptance fixtures mix two evidence classes. The positive fixture is
+entirely invented synthetic data: an invented 260-contact manufacturer,
 supplier and offer. Its arithmetic is independently specified: 4 units × 175
 cents = 700 cents extended, plus 500 shipping, 80 tax and 20 other fees = 1300
-cents landed. The historical TE/LCSC catalog fixture is frozen and is never
-refreshed by the evaluator; its unknown packaging, snapshot-only source,
-changed applied filter and missing quote keep the candidate on `HOLD`. An
-empty filtered result establishes no zero stock.
+cents landed. The historical TE/LCSC records are frozen reference declarations
+and are never refreshed by the evaluator: the catalog observation keeps
+packaging, quote, exact receipt time and delivery unknown, so its
+snapshot-only source, changed applied filter and absent quote keep the
+candidate on `HOLD`. The TE drawing record declares the historically inspected
+`ENG_CD_2309407_5.pdf` revision 5, pinned source locator and sheets 1–3 facts,
+including the recommended top footprint on sheet 2; declaring a historical
+download and applicable-verification outcome models retained evidence and does
+not perform or prove a new retrieval. Alternate-MPN, wrong-orientation,
+incomplete-specification and absent-document cases are deliberately modified
+controls, not historical facts. An empty filtered result establishes no zero
+stock.
 
 The bounded 7A contract remains offline. The live read-only DigiKey pilot is
 7B, and wiring uncovered inventory gaps into sourcing/feasibility is 7C;

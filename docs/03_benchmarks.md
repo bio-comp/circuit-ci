@@ -54,26 +54,34 @@ controls, not extrema measurements or physical acceptance.
 ### Offline sourcing-evidence controls
 
 `tests/test_sourcing.py` and `tests/test_sourcing_inventory.py` exercise the
-offline sourcing contract with invented data only; no supplier API, catalog
-refresh, credential or purchase is involved. The synthetic positive fixture
-asserts ten independent passing axes and independently computed 700-cent
-extended / 1300-cent landed totals for 4 units at 175 cents plus 500, 80 and 20
-cents. A frozen historical TE Connectivity 2309407-1 / LCSC C592559 snapshot
-checks exact identity while unverified packaging, snapshot-only coverage and a
-changed applied stock filter withhold qualification; a separate frozen empty
-search preserves incomplete diagnostics without inferring zero stock. Mutation
+offline sourcing contract with invented synthetic data and frozen historical
+reference declarations; no supplier API, catalog refresh, credential or
+purchase is involved. The synthetic positive fixture asserts ten independent
+passing axes and independently computed 700-cent extended / 1300-cent landed
+totals for 4 units at 175 cents plus 500, 80 and 20 cents. A frozen historical
+TE Connectivity 2309407-1 / LCSC C592559 snapshot checks exact identity while
+unverified packaging, snapshot-only coverage and a changed applied stock filter
+withhold qualification; a separate frozen empty search preserves incomplete
+diagnostics without inferring zero stock. The historical TE drawing
+`ENG_CD_2309407_5.pdf` revision 5 is a frozen declaration with its pinned public
+source locator and sheets 1–3 specification; alternate-MPN, wrong-orientation,
+incomplete-specification and absent-document records are deliberately modified
+controls. Report semantic controls rederive the complete result list and reject
+tampered axis, quantity, cost, disposition and binding fields. Mutation
 controls cover identity, variant, document, specification, coverage,
 freshness, lifecycle, quantity, delivery and cost axes, including known
-mismatch surviving missing evidence. Hypothesis properties check candidate
-permutation, monotonic quantity failures, stock resolution and integer cost
-arithmetic. Executed known-bad controls implement prefix matching, first-result
-selection, download-success-as-document-success, receipt-age freshness,
+mismatch surviving missing evidence, a required physical revision that this
+schema cannot establish, delivery before evaluation, and cost requiring a
+matching region. Hypothesis properties check candidate permutation, monotonic
+quantity failures, stock resolution and integer cost arithmetic. Executed
+known-bad controls implement prefix matching, first-result selection,
+download-success-as-document-success, receipt-age freshness,
 empty-result-as-zero-stock, shared-inventory double counting and
 unknown-charges-as-zero, and demonstrate disagreement with the independent
 expected results. Inventory controls assert conservation, shared-unit
-allocation and rejection of duplicate identities. These are synthetic software
-controls, not current supplier availability, physical fit or procurement
-qualification.
+allocation, exact-revision reuse, list-only ingress and rejection of duplicate
+or padded identities. These are offline software controls, not current supplier
+availability, physical fit or procurement qualification.
 
 ## Proposed comparative benchmark — not performed
 
