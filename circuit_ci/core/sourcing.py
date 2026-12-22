@@ -14,7 +14,7 @@ import re
 from datetime import datetime
 from typing import Annotated, Literal, Self
 
-from pydantic import AfterValidator, Field, model_validator
+from pydantic import AfterValidator, Field, field_validator, model_validator
 
 from .schemas import NonblankText, StrictStateModel, UtcTimestamp
 
@@ -348,6 +348,13 @@ class SourcingReportV1(StrictStateModel):
     search_outcome: SearchOutcome
     candidate_results: list[CandidateResultV1]
     live_procurement_qualified: Literal[False] = False
+
+    @field_validator("live_procurement_qualified", mode="before")
+    @classmethod
+    def require_literal_false(cls, value: object) -> Literal[False]:
+        if value is not False:
+            raise ValueError("live_procurement_qualified must be Boolean false")
+        return False
 
     @model_validator(mode="after")
     def results_consistent(self) -> Self:

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import itertools
+import json
 
 import pytest
 from hypothesis import given, settings
@@ -2013,3 +2014,50 @@ def test_r1_missing_timestamp_is_unknown_for_both_freshness_components(field: st
     candidate = only_candidate(report)
     assert candidate.freshness.status == "HOLD"
     assert_reason(candidate.freshness, "FRESHNESS_UNKNOWN")
+
+
+# ---------------------------------------------------------------------------
+# R2 strict sentinel correction
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "value,accepted",
+    [
+        (False, True),
+        (0, False),
+        (0.0, False),
+        (-0.0, False),
+        (True, False),
+        (1, False),
+        ("false", False),
+        ("0", False),
+        (None, False),
+    ],
+)
+def test_r2_live_procurement_qualified_accepts_only_boolean_false(
+    value: object, accepted: bool
+) -> None:
+    payload = json.loads(run().model_dump_json())
+    payload["live_procurement_qualified"] = value
+    if accepted:
+        assert SourcingReportV1.model_validate(payload).live_procurement_qualified is False
+        assert (
+            SourcingReportV1.model_validate_json(json.dumps(payload)).live_procurement_qualified
+            is False
+        )
+    else:
+        with pytest.raises(ValidationError):
+            SourcingReportV1.model_validate(payload)
+        with pytest.raises(ValidationError):
+            SourcingReportV1.model_validate_json(json.dumps(payload))
+
+
+def test_r2_live_procurement_qualified_omitted_defaults_to_boolean_false() -> None:
+    payload = json.loads(run().model_dump_json())
+    del payload["live_procurement_qualified"]
+    assert SourcingReportV1.model_validate(payload).live_procurement_qualified is False
+    assert (
+        SourcingReportV1.model_validate_json(json.dumps(payload)).live_procurement_qualified
+        is False
+    )
