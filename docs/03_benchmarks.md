@@ -51,6 +51,30 @@ subprocess with a 640-digit integer-string limit and a hostile decimal context,
 then verify exact values and report round-trip. They remain synthetic software
 controls, not extrema measurements or physical acceptance.
 
+### Offline sourcing-evidence controls
+
+`tests/test_sourcing.py` and `tests/test_sourcing_inventory.py` exercise the
+offline sourcing contract with invented data only; no supplier API, catalog
+refresh, credential or purchase is involved. The synthetic positive fixture
+asserts ten independent passing axes and independently computed 700-cent
+extended / 1300-cent landed totals for 4 units at 175 cents plus 500, 80 and 20
+cents. A frozen historical TE Connectivity 2309407-1 / LCSC C592559 snapshot
+checks exact identity while unverified packaging, snapshot-only coverage and a
+changed applied stock filter withhold qualification; a separate frozen empty
+search preserves incomplete diagnostics without inferring zero stock. Mutation
+controls cover identity, variant, document, specification, coverage,
+freshness, lifecycle, quantity, delivery and cost axes, including known
+mismatch surviving missing evidence. Hypothesis properties check candidate
+permutation, monotonic quantity failures, stock resolution and integer cost
+arithmetic. Executed known-bad controls implement prefix matching, first-result
+selection, download-success-as-document-success, receipt-age freshness,
+empty-result-as-zero-stock, shared-inventory double counting and
+unknown-charges-as-zero, and demonstrate disagreement with the independent
+expected results. Inventory controls assert conservation, shared-unit
+allocation and rejection of duplicate identities. These are synthetic software
+controls, not current supplier availability, physical fit or procurement
+qualification.
+
 ## Proposed comparative benchmark — not performed
 
 A future study **could** compare an LLM-only design-proposal baseline against

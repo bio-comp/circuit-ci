@@ -312,6 +312,88 @@ hex digest. Caller labels and timestamps are absent, so equivalent numeric
 spellings and omitted/default values share an identity, while material scope,
 source, unit, bound, applicability or dependency changes do not.
 
+## Offline sourcing evidence qualification (v1 request)
+
+`circuit_ci.core.sourcing` adds a provider-neutral, library-only evaluator of
+one exact component requirement and its candidate sourcing records. It is
+**not** a DigiKey, KiCad Happy or PCB-parts adapter: it opens no supplier
+client, needs no credential, performs no network or catalog access, parses no
+datasheet and purchases nothing. The installed CLI is unchanged. Live supplier
+integration remains [issue #7](https://github.com/bio-comp/circuit-ci/issues/7),
+trusted acquisition remains [#26](https://github.com/bio-comp/circuit-ci/issues/26),
+and general inventory optimization remains
+[#17](https://github.com/bio-comp/circuit-ci/issues/17).
+
+`SourcingRequestV1` binds one uncovered `InventoryGapV1` (`uncovered_qty > 0`)
+to a complete nominal `ConnectorSpecV1`, one exact `target_supplier` /
+`target_sku` / `target_packaging` offer, region, currency, `evaluated_at`,
+`required_by` and TTL. `SearchObservationV1` preserves the provider and source
+locator, snapshot/direct source kind, requested and applied stock filters,
+coverage, warnings (`[]` is an observed absence; `None` is unknown),
+diagnostics, outcome and typed `CandidateV1` records. A candidate carries an
+optional document record and an optional supply record; supply evidence must
+bind exactly to its candidate's part, supplier, SKU and packaging. Every
+boundary revalidates typed instances, including bypass-constructed ones;
+unknown fields, wrong scalar/container types, booleans or numeric strings as
+integers, naive timestamps and padded or empty identifiers are rejected before
+a report exists. Structural inconsistency raises `SourcingInputError` or a
+validation error and returns no report.
+
+The first supported profile is a connector whose required attributes are
+contact count, pitch in micrometres, profile in micrometres, orientation
+(`STANDARD_TOP` / `REVERSE_BOTTOM`) and mounting (`SMT` / `THROUGH_HOLE`).
+Required attributes compare by exact equality only: the evaluator introduces
+no tolerance band, geometric inference or physical fit assertion
+(`physical_fit` is always `UNVERIFIED`).
+
+Each candidate receives ten independent axis results, each `PASS`, `FAIL` or
+`HOLD` with stable reason codes: identity, orderable variant, document,
+specification, search coverage, freshness, lifecycle, quantity, delivery and
+landed cost. Precedence is: any `FAIL` → `OFFLINE_FAIL`; otherwise any `HOLD` →
+`HOLD`; otherwise all ten pass on a `SYNTHETIC_DIRECT` source →
+`FIXTURE_QUALIFIED`. A `CATALOG_SNAPSHOT` can never be fixture-qualified.
+`FIXTURE_QUALIFIED` means the bounded offline criteria were exercised; it is
+not a supplier qualification. The report always sets
+`live_procurement_qualified` to `False` and never emits `BUILD_READY`,
+`PROCUREMENT_QUALIFIED` or `AUTO_PASS`.
+
+Notable semantics: MPN, manufacturer, supplier and SKU identity are exact,
+never prefix-matched or case-folded. A successful download alone does not pass
+document evidence; a wrong subject or `WRONG` verification fails it, while a
+missing revision or `UNVERIFIED` content withholds it. A known specification
+mismatch survives another unknown attribute. Stock and price freshness are
+evaluated separately from `data_as_of` and `price_as_of` against `observed_at`,
+`evaluated_at` and an inclusive TTL; refreshing the receipt time does not
+refresh older data. Quantity checks apply only to an identity- and
+variant-matched synthetic-direct record with fresh stock, and require the
+proposed order to cover the uncovered quantity, MOQ, order increment and
+available stock. Delivery qualifies only dated on-hand evidence in the exact
+request region; generic lead time and inbound stock do not. Landed cost uses
+integer minor units, requires every monetary component and the proposed
+quantity, evaluates only USD, and performs no conversion or inference of a
+missing charge to zero. A conditional cost may pass while an independent
+quantity axis fails, without implying orderability.
+
+`compute_inventory_gaps()` is a deliberately minimal reuse fixture: it
+allocates only owned, available, condition- and revision-verified units with a
+known revision and exact manufacturer/MPN (and requested revision), in sorted
+requirement and unit order, never reusing a unit. It is not an optimal
+allocation policy, does not reserve real inventory and is not the completed
+[#17](https://github.com/bio-comp/circuit-ci/issues/17) solution. A zero gap is
+rejected by `SourcingRequestV1`.
+
+The synthetic acceptance fixture uses an invented 260-contact manufacturer,
+supplier and offer. Its arithmetic is independently specified: 4 units × 175
+cents = 700 cents extended, plus 500 shipping, 80 tax and 20 other fees = 1300
+cents landed. The historical TE/LCSC catalog fixture is frozen and is never
+refreshed by the evaluator; its unknown packaging, snapshot-only source,
+changed applied filter and missing quote keep the candidate on `HOLD`. An
+empty filtered result establishes no zero stock.
+
+The bounded 7A contract remains offline. The live read-only DigiKey pilot is
+7B, and wiring uncovered inventory gaps into sourcing/feasibility is 7C;
+neither is implemented here.
+
 ## Scoped rule evidence and status semantics
 
 The v1 PSU path reports pack version 0.0.2; the v1 op-amp and v2 PSU paths report version 0.0.3. Evaluation is conditional on validated
