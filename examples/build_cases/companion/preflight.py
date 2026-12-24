@@ -620,8 +620,33 @@ def load_declaration(path: Path) -> Declaration:
         )
     except json.JSONDecodeError as error:
         raise ValueError(f"declaration is not valid JSON: {error}") from error
-    _validate_unicode(payload)
-    return Declaration.model_validate(payload)
+    except RecursionError as error:
+        raise ValueError("declaration is not valid JSON: nesting is too deep") from error
+    try:
+        _validate_unicode(payload)
+        return Declaration.model_validate(payload)
+    except RecursionError as error:
+        raise ValueError("declaration validation failed: nesting is too deep") from error
+
+
+def _display_line(value: str) -> str:
+    """Escape control and line-breaking characters for one physical report line."""
+    out: list[str] = []
+    for char in value:
+        code = ord(char)
+        if char == "\n":
+            out.append("\\n")
+        elif char == "\r":
+            out.append("\\r")
+        elif char == "\t":
+            out.append("\\t")
+        elif code < 0x20 or code == 0x7F or 0x80 <= code <= 0x9F:
+            out.append(f"\\x{code:02x}")
+        elif code in (0x2028, 0x2029):
+            out.append(f"\\u{code:04x}")
+        else:
+            out.append(char)
+    return "".join(out)
 
 
 def render_text(report: PreflightReport) -> str:
@@ -636,13 +661,33 @@ def render_text(report: PreflightReport) -> str:
     for finding in report.findings:
         lines.append(f"[{finding.kind.upper()}] {finding.code}: {finding.summary}")
         for detail in finding.details:
-            lines.append(f"  - {detail}")
+            lines.append(f"  - {_display_line(detail)}")
         if finding.next_step is not None:
             lines.append(f"  next: {finding.next_step}")
     if report.next_steps:
         lines.extend(["", "Next engineering steps:"])
         lines.extend(f"- {step}" for step in report.next_steps)
     return "\n".join(lines) + "\n"
+
+
+def _stdout_is_utf8() -> bool:
+    encoding = (getattr(sys.stdout, "encoding", "") or "").lower().replace("-", "_")
+    return encoding in {"utf_8", "utf8"}
+
+
+def _write_stdout(text: str) -> None:
+    if _stdout_is_utf8():
+        sys.stdout.write(text)
+        sys.stdout.flush()
+        return
+    data = text.encode("utf-8")
+    buffer = getattr(sys.stdout, "buffer", None)
+    if buffer is not None:
+        buffer.write(data)
+        buffer.flush()
+        return
+    sys.stdout.write(text)
+    sys.stdout.flush()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -657,10 +702,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"invalid declaration: {error}", file=sys.stderr)
         return 2
     report = evaluate(declaration)
-    if arguments.as_json:
-        print(report.model_dump_json(indent=2))
-    else:
-        print(render_text(report), end="")
+    output = report.model_dump_json(indent=2) + "\n" if arguments.as_json else render_text(report)
+    try:
+        _write_stdout(output)
+    except OSError as error:
+        print(f"output delivery failed: {error}", file=sys.stderr)
+        return 1
     return 0
 
 
