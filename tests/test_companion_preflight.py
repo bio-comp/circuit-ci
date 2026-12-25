@@ -699,6 +699,106 @@ def test_cli_accepts_the_supported_fixture(capsys: pytest.CaptureFixture[str]) -
     assert json.loads(capsys.readouterr().out)["verdict"] == "SUPPORTED_DECLARED_CONFIGURATION"
 
 
+class _BinaryBuffer:
+    def __init__(self, *, limit: int | None = None, fail_flush: bool = False) -> None:
+        self.data = bytearray()
+        self.limit = limit
+        self.fail_flush = fail_flush
+        self.flush_calls = 0
+
+    def write(self, data: bytes) -> int:
+        chunk = bytes(data)
+        if self.limit is None:
+            self.data.extend(chunk)
+            return len(chunk)
+        remaining = self.limit - len(self.data)
+        if remaining <= 0:
+            return 0
+        take = chunk[:remaining]
+        self.data.extend(take)
+        return len(take)
+
+    def flush(self) -> None:
+        self.flush_calls += 1
+        if self.fail_flush:
+            raise OSError("flush failed")
+
+
+class _BinaryStdout:
+    encoding = "ascii"
+
+    def __init__(self, buffer: _BinaryBuffer) -> None:
+        self.buffer = buffer
+
+
+class _TextStdout:
+    encoding = "utf-8"
+
+    def __init__(self, *, limit: int | None = None, fail_flush: bool = False) -> None:
+        self.data = ""
+        self.limit = limit
+        self.fail_flush = fail_flush
+        self.flush_calls = 0
+
+    def write(self, text: str) -> int:
+        if self.limit is None:
+            self.data += text
+            return len(text)
+        remaining = self.limit - len(self.data)
+        if remaining <= 0:
+            return 0
+        take = text[:remaining]
+        self.data += take
+        return len(take)
+
+    def flush(self) -> None:
+        self.flush_calls += 1
+        if self.fail_flush:
+            raise OSError("flush failed")
+
+
+def test_write_stdout_binary_complete_and_flushes(monkeypatch: pytest.MonkeyPatch) -> None:
+    buffer = _BinaryBuffer()
+    monkeypatch.setattr(sys, "stdout", _BinaryStdout(buffer))
+    preflight._write_stdout("café 🔦\n")
+    assert buffer.data == "café 🔦\n".encode("utf-8")
+    assert buffer.flush_calls == 1
+
+
+def test_write_stdout_rejects_short_binary_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    buffer = _BinaryBuffer(limit=5)
+    monkeypatch.setattr(sys, "stdout", _BinaryStdout(buffer))
+    with pytest.raises(OSError, match="incomplete stdout write"):
+        preflight._write_stdout("café 🔦\n")
+    assert bytes(buffer.data) == "café 🔦\n".encode("utf-8")[:5]
+
+
+def test_write_stdout_rejects_short_text_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    stdout = _TextStdout(limit=3)
+    monkeypatch.setattr(sys, "stdout", stdout)
+    with pytest.raises(OSError, match="incomplete stdout write"):
+        preflight._write_stdout("café 🔦\n")
+    assert stdout.data == "café 🔦\n"[:3]
+
+
+def test_write_stdout_rejects_no_progress_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    buffer = _BinaryBuffer(limit=0)
+    monkeypatch.setattr(sys, "stdout", _BinaryStdout(buffer))
+    with pytest.raises(OSError, match="incomplete stdout write"):
+        preflight._write_stdout("report\n")
+
+
+def test_write_stdout_reports_flush_failure_after_complete_write(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    buffer = _BinaryBuffer(fail_flush=True)
+    monkeypatch.setattr(sys, "stdout", _BinaryStdout(buffer))
+    with pytest.raises(OSError, match="flush failed"):
+        preflight._write_stdout("complete\n")
+    assert buffer.data == b"complete\n"
+    assert buffer.flush_calls == 1
+
+
 def test_main_reports_output_delivery_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     class BrokenStdout(io.StringIO):
         encoding = "utf-8"
@@ -714,6 +814,62 @@ def test_main_reports_output_delivery_failure(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(sys, "stderr", err)
     assert preflight.main([str(SUPPORTED)]) == 1
     assert "output delivery failed" in err.getvalue()
+
+
+def _large_unicode_declaration() -> dict[str, object]:
+    return _supported_with_remaining("café 🔦 " * 50000)
+
+
+@pytest.mark.parametrize("json_mode", [False, True], ids=["text", "json"])
+@pytest.mark.parametrize("encoding", ["ascii:strict", "utf-8:strict"])
+def test_cli_fails_closed_on_truncated_nonblocking_pipe(
+    tmp_path: Path, json_mode: bool, encoding: str
+) -> None:
+    payload = _large_unicode_declaration()
+    path = tmp_path / "large.json"
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    if json_mode:
+        expected = preflight.evaluate(load_declaration(path)).model_dump_json(indent=2) + "\n"
+    else:
+        expected = preflight.render_text(preflight.evaluate(load_declaration(path)))
+    expected_bytes = expected.encode("utf-8")
+    assert len(expected_bytes) > 65536
+
+    r_fd, w_fd = os.pipe()
+    os.set_blocking(w_fd, False)
+    env = dict(os.environ)
+    env.pop("NO_COLOR", None)
+    env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONIOENCODING"] = encoding
+    argv = [
+        sys.executable,
+        str(Path(__file__).resolve().parents[1] / "examples/build_cases/companion/preflight.py"),
+        str(path),
+    ]
+    if json_mode:
+        argv.append("--json")
+    proc = subprocess.Popen(argv, stdout=w_fd, stderr=subprocess.PIPE, env=env)
+    os.close(w_fd)
+    try:
+        proc.wait(timeout=30)
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(r_fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        stdout = b"".join(chunks)
+        stderr = proc.stderr.read() if proc.stderr is not None else b""
+    finally:
+        os.close(r_fd)
+        if proc.stderr is not None:
+            proc.stderr.close()
+
+    assert proc.returncode != 0
+    assert proc.returncode == 1
+    assert b"output delivery failed" in stderr
+    assert b"Traceback" not in stderr
+    assert 0 < len(stdout) < len(expected_bytes)
 
 
 # --- Issue #23 report integrity: reject deep nesting consistently ---

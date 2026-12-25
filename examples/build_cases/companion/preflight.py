@@ -670,23 +670,30 @@ def render_text(report: PreflightReport) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _stdout_is_utf8() -> bool:
-    encoding = (getattr(sys.stdout, "encoding", "") or "").lower().replace("-", "_")
-    return encoding in {"utf_8", "utf8"}
+def _write_all_bytes(stream: object, data: bytes) -> None:
+    written = stream.write(data)  # type: ignore[attr-defined]
+    if not isinstance(written, int):
+        raise OSError("stdout write did not report bytes written")
+    if written != len(data):
+        raise OSError(f"incomplete stdout write: wrote {written} of {len(data)} bytes")
+
+
+def _write_all_text(stream: object, text: str) -> None:
+    written = stream.write(text)  # type: ignore[attr-defined]
+    if not isinstance(written, int):
+        raise OSError("stdout write did not report characters written")
+    if written != len(text):
+        raise OSError(f"incomplete stdout write: wrote {written} of {len(text)} characters")
 
 
 def _write_stdout(text: str) -> None:
-    if _stdout_is_utf8():
-        sys.stdout.write(text)
-        sys.stdout.flush()
-        return
     data = text.encode("utf-8")
     buffer = getattr(sys.stdout, "buffer", None)
     if buffer is not None:
-        buffer.write(data)
+        _write_all_bytes(buffer, data)
         buffer.flush()
         return
-    sys.stdout.write(text)
+    _write_all_text(sys.stdout, text)
     sys.stdout.flush()
 
 
