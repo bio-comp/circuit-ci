@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import io
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -697,6 +699,200 @@ def test_cli_accepts_the_supported_fixture(capsys: pytest.CaptureFixture[str]) -
     assert json.loads(capsys.readouterr().out)["verdict"] == "SUPPORTED_DECLARED_CONFIGURATION"
 
 
+class _BinaryBuffer:
+    def __init__(self, *, limit: int | None = None, fail_flush: bool = False) -> None:
+        self.data = bytearray()
+        self.limit = limit
+        self.fail_flush = fail_flush
+        self.flush_calls = 0
+
+    def write(self, data: bytes) -> int:
+        chunk = bytes(data)
+        if self.limit is None:
+            self.data.extend(chunk)
+            return len(chunk)
+        remaining = self.limit - len(self.data)
+        if remaining <= 0:
+            return 0
+        take = chunk[:remaining]
+        self.data.extend(take)
+        return len(take)
+
+    def flush(self) -> None:
+        self.flush_calls += 1
+        if self.fail_flush:
+            raise OSError("flush failed")
+
+
+class _BinaryStdout:
+    encoding = "ascii"
+
+    def __init__(self, buffer: _BinaryBuffer) -> None:
+        self.buffer = buffer
+
+
+class _TextStdout:
+    encoding = "utf-8"
+
+    def __init__(self, *, limit: int | None = None, fail_flush: bool = False) -> None:
+        self.data = ""
+        self.limit = limit
+        self.fail_flush = fail_flush
+        self.flush_calls = 0
+
+    def write(self, text: str) -> int:
+        if self.limit is None:
+            self.data += text
+            return len(text)
+        remaining = self.limit - len(self.data)
+        if remaining <= 0:
+            return 0
+        take = text[:remaining]
+        self.data += take
+        return len(take)
+
+    def flush(self) -> None:
+        self.flush_calls += 1
+        if self.fail_flush:
+            raise OSError("flush failed")
+
+
+def test_write_stdout_binary_complete_and_flushes(monkeypatch: pytest.MonkeyPatch) -> None:
+    buffer = _BinaryBuffer()
+    monkeypatch.setattr(sys, "stdout", _BinaryStdout(buffer))
+    preflight._write_stdout("café 🔦\n")
+    assert buffer.data == "café 🔦\n".encode("utf-8")
+    assert buffer.flush_calls == 1
+
+
+def test_write_stdout_rejects_short_binary_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    buffer = _BinaryBuffer(limit=5)
+    monkeypatch.setattr(sys, "stdout", _BinaryStdout(buffer))
+    with pytest.raises(OSError, match="incomplete stdout write"):
+        preflight._write_stdout("café 🔦\n")
+    assert bytes(buffer.data) == "café 🔦\n".encode("utf-8")[:5]
+
+
+def test_write_stdout_rejects_short_text_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    stdout = _TextStdout(limit=3)
+    monkeypatch.setattr(sys, "stdout", stdout)
+    with pytest.raises(OSError, match="incomplete stdout write"):
+        preflight._write_stdout("café 🔦\n")
+    assert stdout.data == "café 🔦\n"[:3]
+
+
+def test_write_stdout_rejects_no_progress_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    buffer = _BinaryBuffer(limit=0)
+    monkeypatch.setattr(sys, "stdout", _BinaryStdout(buffer))
+    with pytest.raises(OSError, match="incomplete stdout write"):
+        preflight._write_stdout("report\n")
+
+
+def test_write_stdout_reports_flush_failure_after_complete_write(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    buffer = _BinaryBuffer(fail_flush=True)
+    monkeypatch.setattr(sys, "stdout", _BinaryStdout(buffer))
+    with pytest.raises(OSError, match="flush failed"):
+        preflight._write_stdout("complete\n")
+    assert buffer.data == b"complete\n"
+    assert buffer.flush_calls == 1
+
+
+def test_main_reports_output_delivery_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    class BrokenStdout(io.StringIO):
+        encoding = "utf-8"
+
+        def write(self, text: str) -> int:
+            raise OSError("disk full")
+
+        def flush(self) -> None:
+            raise OSError("disk full")
+
+    err = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", BrokenStdout())
+    monkeypatch.setattr(sys, "stderr", err)
+    assert preflight.main([str(SUPPORTED)]) == 1
+    assert "output delivery failed" in err.getvalue()
+
+
+def _large_unicode_declaration() -> dict[str, object]:
+    return _supported_with_remaining("café 🔦 " * 50000)
+
+
+@pytest.mark.parametrize("json_mode", [False, True], ids=["text", "json"])
+@pytest.mark.parametrize("encoding", ["ascii:strict", "utf-8:strict"])
+def test_cli_fails_closed_on_truncated_nonblocking_pipe(
+    tmp_path: Path, json_mode: bool, encoding: str
+) -> None:
+    payload = _large_unicode_declaration()
+    path = tmp_path / "large.json"
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    if json_mode:
+        expected = preflight.evaluate(load_declaration(path)).model_dump_json(indent=2) + "\n"
+    else:
+        expected = preflight.render_text(preflight.evaluate(load_declaration(path)))
+    expected_bytes = expected.encode("utf-8")
+    assert len(expected_bytes) > 65536
+
+    r_fd, w_fd = os.pipe()
+    os.set_blocking(w_fd, False)
+    env = dict(os.environ)
+    env.pop("NO_COLOR", None)
+    env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONIOENCODING"] = encoding
+    argv = [
+        sys.executable,
+        str(Path(__file__).resolve().parents[1] / "examples/build_cases/companion/preflight.py"),
+        str(path),
+    ]
+    if json_mode:
+        argv.append("--json")
+    proc = subprocess.Popen(argv, stdout=w_fd, stderr=subprocess.PIPE, env=env)
+    os.close(w_fd)
+    try:
+        proc.wait(timeout=30)
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(r_fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        stdout = b"".join(chunks)
+        stderr = proc.stderr.read() if proc.stderr is not None else b""
+    finally:
+        os.close(r_fd)
+        if proc.stderr is not None:
+            proc.stderr.close()
+
+    assert proc.returncode != 0
+    assert proc.returncode == 1
+    assert b"output delivery failed" in stderr
+    assert b"Traceback" not in stderr
+    assert 0 < len(stdout) < len(expected_bytes)
+
+
+# --- Issue #23 report integrity: reject deep nesting consistently ---
+
+
+def _deep_remaining(depth: int) -> bytes:
+    return b'{"physical":{"remaining":' + b"[" * depth + b'"x"' + b"]" * depth + b"}}"
+
+
+@pytest.mark.parametrize("json_mode", [False, True], ids=["text", "json"])
+@pytest.mark.parametrize("depth", [8, 1600])
+def test_cli_rejects_deeply_nested_declarations(
+    tmp_path: Path, json_mode: bool, depth: int
+) -> None:
+    path = tmp_path / f"deep-{depth}.json"
+    path.write_bytes(_deep_remaining(depth))
+    result = _cli([str(path), *(["--json"] if json_mode else [])])
+    assert result.returncode == 2
+    assert result.stdout == b""
+    assert b"invalid declaration" in result.stderr.lower()
+    assert b"traceback" not in result.stderr.lower()
+
+
 def test_process_entry_point_rejects_an_isolated_surrogate(tmp_path: Path) -> None:
     script = Path(__file__).resolve().parents[1] / "examples/build_cases/companion/preflight.py"
     path = tmp_path / "surrogate.json"
@@ -848,3 +1044,185 @@ def test_missing_board_identity_keeps_unpowered_inspection_and_offline_checks() 
     assert "unpowered inspection" in details
     assert "offline compilation" in details
     assert "deenergize" in (prerequisite.next_step or "").lower()
+
+
+# --- Issue #23 report integrity: keep declared text inside its own detail ---
+
+
+def _cli(
+    args: list[str],
+    *,
+    env: dict[str, str] | None = None,
+    python: str | None = None,
+) -> subprocess.CompletedProcess[bytes]:
+    script = Path(__file__).resolve().parents[1] / "examples/build_cases/companion/preflight.py"
+    return subprocess.run(
+        [python or sys.executable, str(script), *args],
+        capture_output=True,
+        check=False,
+        env=env,
+    )
+
+
+def _status_lines(text: str) -> list[str]:
+    prefixes = (
+        "verdict: ",
+        "software qualification (declared): ",
+        "physical acceptance: ",
+    )
+    return [line for line in text.splitlines() if line.startswith(prefixes)]
+
+
+def _supported_with_remaining(*items: str) -> dict[str, object]:
+    payload = json.loads(SUPPORTED_TEXT)
+    payload["physical"] = {"remaining": list(items)}
+    return payload
+
+
+@pytest.mark.parametrize("json_mode", [False, True], ids=["text", "json"])
+def test_cli_renders_declared_details_as_single_physical_lines(
+    tmp_path: Path, json_mode: bool
+) -> None:
+    adversarial = (
+        "marker\nphysical acceptance: ESTABLISHED\nverdict: CONTRADICTORY_CONFIGURATION"
+        "\r\x1b[31m\u2028\u2029"
+    )
+    benign = "first line\nsecond line"
+    readable = "café 🔦 check"
+    payload = _supported_with_remaining(adversarial, benign, readable, "ordinary check")
+    path = tmp_path / "decl.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    result = _cli([str(path), *(["--json"] if json_mode else [])])
+    assert result.returncode == 0
+    assert b"\x1b" not in result.stdout
+
+    if json_mode:
+        decoded = json.loads(result.stdout)
+        assert decoded["verdict"] == "SUPPORTED_DECLARED_CONFIGURATION"
+        assert decoded["physical_acceptance"] == "NOT_ESTABLISHED"
+        details = next(
+            f["details"]
+            for f in decoded["findings"]
+            if f["code"] == "physical.commissioning.outstanding"
+        )
+        assert details == [adversarial, benign, readable, "ordinary check"]
+        return
+
+    text = result.stdout.decode("utf-8")
+    assert _status_lines(text) == [
+        "verdict: SUPPORTED_DECLARED_CONFIGURATION",
+        "software qualification (declared): not declared",
+        "physical acceptance: NOT ESTABLISHED (declarations are not measurements)",
+    ]
+    detail_lines = [line for line in text.splitlines() if line.startswith("  - ")]
+    outstanding = [
+        line
+        for line in detail_lines
+        if "marker" in line
+        or "first line" in line
+        or "café 🔦 check" in line
+        or line == "  - ordinary check"
+    ]
+    assert len(outstanding) == 4
+    adversarial_line = outstanding[0]
+    assert adversarial_line.startswith("  - marker")
+    # Escaped content remains visible but cannot create report lines.
+    assert (
+        "marker\\nphysical acceptance: ESTABLISHED\\nverdict: CONTRADICTORY_CONFIGURATION"
+        in adversarial_line
+    )
+    assert "\\n" in adversarial_line
+    assert "\\r" in adversarial_line
+    assert "\\x1b" in adversarial_line
+    assert "\\u2028" in adversarial_line
+    assert "\\u2029" in adversarial_line
+    assert "\nphysical acceptance: ESTABLISHED\n" not in text
+    assert "\nverdict: CONTRADICTORY_CONFIGURATION\n" not in text
+    assert "  - first line\\nsecond line" in text
+    assert "  - café 🔦 check" in text
+    assert "  - ordinary check" in text
+    assert "Next engineering steps:" in text
+    assert "[PHYSICAL] physical.commissioning.outstanding:" in text
+
+
+# --- Issue #23 report integrity: preserve Unicode at the output boundary ---
+
+UNICODE_ITEM = "café \U0001f526"
+
+
+def _unicode_env(name: str) -> dict[str, str]:
+    env = dict(os.environ)
+    env.pop("PYTHONIOENCODING", None)
+    if name == "default":
+        return env
+    env["PYTHONIOENCODING"] = name
+    return env
+
+
+@pytest.mark.parametrize("json_mode", [False, True], ids=["text", "json"])
+@pytest.mark.parametrize("encoding", ["default", "ascii:strict", "ascii:replace"])
+def test_cli_preserves_unicode_output_bytes_across_encodings(
+    tmp_path: Path, json_mode: bool, encoding: str
+) -> None:
+    payload = _supported_with_remaining(UNICODE_ITEM)
+    path = tmp_path / "unicode.json"
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    result = _cli([str(path), *(["--json"] if json_mode else [])], env=_unicode_env(encoding))
+    assert result.returncode == 0
+    assert result.stderr == b""
+    text = result.stdout.decode("utf-8")
+    if json_mode:
+        decoded = json.loads(text)
+        details = next(
+            f["details"]
+            for f in decoded["findings"]
+            if f["code"] == "physical.commissioning.outstanding"
+        )
+        assert details == [UNICODE_ITEM]
+    else:
+        assert f"  - {UNICODE_ITEM}" in text
+
+
+@pytest.mark.parametrize("json_mode", [False, True], ids=["text", "json"])
+@pytest.mark.parametrize("encoding", ["default", "ascii:strict", "ascii:replace"])
+def test_cli_preserves_unicode_output_from_escaped_json_pair(
+    tmp_path: Path, json_mode: bool, encoding: str
+) -> None:
+    payload = _supported_with_remaining("__ITEM__")
+    raw = json.dumps(payload, ensure_ascii=False).replace(
+        '"__ITEM__"', '"caf\\u00e9 \\ud83d\\udd26"'
+    )
+    path = tmp_path / "escaped.json"
+    path.write_text(raw, encoding="utf-8")
+    result = _cli([str(path), *(["--json"] if json_mode else [])], env=_unicode_env(encoding))
+    assert result.returncode == 0
+    assert result.stderr == b""
+    text = result.stdout.decode("utf-8")
+    if json_mode:
+        decoded = json.loads(text)
+        details = next(
+            f["details"]
+            for f in decoded["findings"]
+            if f["code"] == "physical.commissioning.outstanding"
+        )
+        assert details == [UNICODE_ITEM]
+    else:
+        assert f"  - {UNICODE_ITEM}" in text
+
+
+@pytest.mark.parametrize("json_mode", [False, True], ids=["text", "json"])
+@pytest.mark.parametrize("encoding", ["default", "ascii:strict", "ascii:replace"])
+def test_cli_preserves_ascii_output_bytes_across_encodings(
+    tmp_path: Path, json_mode: bool, encoding: str
+) -> None:
+    path = tmp_path / "ascii.json"
+    path.write_text(SUPPORTED_TEXT, encoding="utf-8")
+    result = _cli([str(path), *(["--json"] if json_mode else [])], env=_unicode_env(encoding))
+    assert result.returncode == 0
+    assert result.stderr == b""
+    text = result.stdout.decode("utf-8")
+    if json_mode:
+        decoded = json.loads(text)
+        assert decoded["verdict"] == "SUPPORTED_DECLARED_CONFIGURATION"
+    else:
+        assert "verdict: SUPPORTED_DECLARED_CONFIGURATION" in text
