@@ -1024,6 +1024,12 @@ class DigikeyObservationV1(StrictStateModel):
             allowed = _FAILURE_REASON_REQUIRED.get(self.outcome, set())
             if not allowed.intersection(self.reasons):
                 raise ValueError("failure outcomes require the applicable failure reason")
+            if not self.endpoint_provenance and self.outcome not in {
+                "UNAVAILABLE",
+                "QUOTA_EXHAUSTED",
+                "TIMEOUT",
+            }:
+                raise ValueError("failure outcomes require attempted endpoint provenance")
             expected_status = {
                 "UNAUTHORIZED": 401,
                 "FORBIDDEN": 403,
@@ -1204,6 +1210,8 @@ class DigikeyObservationV1(StrictStateModel):
             raise ValueError("definitive negative outcomes require complete coverage")
         if "PRODUCT_PRICING" not in self.endpoint_provenance:
             raise ValueError("definitive negative outcomes require pricing provenance")
+        if "PRODUCT_DETAILS" in self.endpoint_provenance:
+            raise ValueError("negative outcomes cannot carry details provenance")
         if not self._filters_known_and_matching() or self._filters_conflict():
             raise ValueError("definitive negative outcomes require known matching filters")
         if {
