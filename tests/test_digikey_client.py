@@ -855,3 +855,72 @@ def test_validation_error_rendering_hides_credential_inputs() -> None:
             {"client_id": "c", "client_secret": "SENSITIVE-MARKER", "account_id": 5}
         )
     assert "SENSITIVE-MARKER" not in str(caught.value)
+
+
+# --------------------------------------------------------------------------- R2 regression contracts
+
+
+def test_r2a_budget_rejects_invalid_initial_counters() -> None:
+    for value in (-1, True, 1.5, "1"):
+        with pytest.raises((TypeError, ValueError)):
+            RequestBudget(product_requests=value)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        RequestBudget(product_requests=3)
+
+
+def test_r2a_budget_counters_and_limits_are_read_only() -> None:
+    budget = RequestBudget()
+    with pytest.raises(AttributeError):
+        budget.product_requests = 0  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        budget.MAX_PRODUCT_REQUESTS = 99  # type: ignore[misc]
+    budget.consume_product()
+    budget.consume_product()
+    with pytest.raises(DigikeyRequestBudgetExceeded):
+        budget.consume_product()
+
+
+def test_r2b_quota_latches_before_redirect_rejection() -> None:
+    harness = Harness(
+        pricing=lambda: httpx2.Response(
+            302,
+            headers={"Location": "https://example.invalid/", "X-RateLimit-Remaining": "0"},
+        )
+    )
+    client = make_client(harness)
+    budget = client.new_budget()
+    with pytest.raises(DigikeyRedirectRejected):
+        client.fetch_pricing("FIXTURE-MPN-1", budget)
+    before = len(harness.requests)
+    with pytest.raises(DigikeyQuotaExhausted):
+        client.fetch_pricing("FIXTURE-MPN-1", client.new_budget())
+    assert len(harness.requests) == before
+    assert any(observation.rate_remaining == 0 for observation in budget.quota_observations)
+
+
+def test_r2b_invalid_json_retains_status_and_quota() -> None:
+    events: list[DigikeyDiagnosticV1] = []
+    harness = Harness(
+        pricing=lambda: httpx2.Response(200, text="{", headers={"X-RateLimit-Remaining": "3"})
+    )
+    client = make_client(harness, diagnostics=events.append)
+    with pytest.raises(DigikeyInvalidResponse):
+        fetch_pricing(client)
+    assert events[-1].http_status == 200
+    assert events[-1].quota is not None
+    assert events[-1].quota.rate_remaining == 3
+
+
+def test_r2d_delayed_token_rejects_when_no_safe_lifetime_remains() -> None:
+    clock = FakeClock()
+
+    def token() -> httpx2.Response:
+        clock.advance(241)
+        return token_response(expires_in=300)
+
+    harness = Harness(token=token)
+    client = make_client(harness, clock=clock)
+    with pytest.raises(DigikeyInvalidResponse):
+        fetch_pricing(client)
+    assert harness.count("/pricing") == 0
+    assert harness.count("/v1/oauth2/token") == 1

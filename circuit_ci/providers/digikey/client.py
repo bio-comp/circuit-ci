@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -42,6 +43,9 @@ TOKEN_PATH = "/v1/oauth2/token"
 PRODUCT_PRICING_PATH = "/products/v4/search/{product_number}/pricing"
 PRODUCT_DETAILS_PATH = "/products/v4/search/{product_number}/productdetails"
 MAX_RESPONSE_BODY_BYTES = 2 * 1024 * 1024
+MAX_JSON_NESTING_DEPTH = 64
+MAX_NUMERIC_MANTISSA_DIGITS = 128
+MAX_NUMERIC_EXPONENT_ABS = 128
 TOKEN_EXPIRY_SAFETY_SECONDS = 60
 MAX_PRODUCT_NUMBER_LENGTH = 200
 MAX_PROVIDER_INTEGER = 2_147_483_647
@@ -135,7 +139,6 @@ def _unsafe_wire_logging() -> bool:
     return any(logging.getLogger(name).isEnabledFor(level) for name, level in _WIRE_LOGGER_LEVELS)
 
 
-@dataclass
 class RequestBudget:
     """Per-requirement request accounting with no automatic retry policy.
 
@@ -144,31 +147,108 @@ class RequestBudget:
     maximums are fixed class constants, not caller-configurable fields.
     """
 
-    product_requests: int = 0
-    product_retries: int = 0
-    oauth_requests: int = 0
-    quota_exhausted: bool = False
-    attempted_endpoints: list[DigikeyEndpoint] = field(default_factory=list)
-    quota_observations: list[DigikeyQuotaEvidenceV1] = field(default_factory=list)
-
     MAX_PRODUCT_REQUESTS: ClassVar[int] = 2
     MAX_PRODUCT_RETRIES: ClassVar[int] = 1
     MAX_OAUTH_REQUESTS: ClassVar[int] = 2
+    _product_requests: int
+    _product_retries: int
+    _oauth_requests: int
+    quota_exhausted: bool
+    attempted_endpoints: list[DigikeyEndpoint]
+    quota_observations: list[DigikeyQuotaEvidenceV1]
+    _COUNTER_NAMES: ClassVar[frozenset[str]] = frozenset(
+        {
+            "product_requests",
+            "product_retries",
+            "oauth_requests",
+            "_product_requests",
+            "_product_retries",
+            "_oauth_requests",
+            "MAX_PRODUCT_REQUESTS",
+            "MAX_PRODUCT_RETRIES",
+            "MAX_OAUTH_REQUESTS",
+        }
+    )
+
+    def __init__(
+        self,
+        product_requests: int = 0,
+        product_retries: int = 0,
+        oauth_requests: int = 0,
+    ) -> None:
+        object.__setattr__(
+            self,
+            "_product_requests",
+            self._validate_counter(
+                "product_requests", product_requests, type(self).MAX_PRODUCT_REQUESTS
+            ),
+        )
+        object.__setattr__(
+            self,
+            "_product_retries",
+            self._validate_counter(
+                "product_retries", product_retries, type(self).MAX_PRODUCT_RETRIES
+            ),
+        )
+        object.__setattr__(
+            self,
+            "_oauth_requests",
+            self._validate_counter("oauth_requests", oauth_requests, type(self).MAX_OAUTH_REQUESTS),
+        )
+        self.quota_exhausted = False
+        self.attempted_endpoints: list[DigikeyEndpoint] = []
+        self.quota_observations: list[DigikeyQuotaEvidenceV1] = []
+
+    @staticmethod
+    def _validate_counter(name: str, value: object, maximum: int) -> int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise TypeError(f"{name} must be an int")
+        if value < 0 or value > maximum:
+            raise ValueError(f"{name} must be between 0 and {maximum}")
+        return value
+
+    def __setattr__(self, name: str, value: object) -> None:
+        if name in type(self)._COUNTER_NAMES:
+            raise AttributeError(f"{name} is read-only")
+        object.__setattr__(self, name, value)
+
+    def __repr__(self) -> str:
+        return (
+            "RequestBudget("
+            f"product_requests={self._product_requests}, "
+            f"product_retries={self._product_retries}, "
+            f"oauth_requests={self._oauth_requests}, "
+            f"quota_exhausted={self.quota_exhausted}, "
+            f"attempted_endpoints={self.attempted_endpoints!r}, "
+            f"quota_observations={self.quota_observations!r})"
+        )
+
+    @property
+    def product_requests(self) -> int:
+        return self._product_requests
+
+    @property
+    def product_retries(self) -> int:
+        return self._product_retries
+
+    @property
+    def oauth_requests(self) -> int:
+        return self._oauth_requests
 
     def consume_product(self) -> None:
-        if self.product_requests >= self.MAX_PRODUCT_REQUESTS:
+        if self._product_requests >= type(self).MAX_PRODUCT_REQUESTS:
             raise DigikeyRequestBudgetExceeded()
-        self.product_requests += 1
+        object.__setattr__(self, "_product_requests", self._product_requests + 1)
 
     def consume_retry(self) -> None:
-        if self.product_retries >= self.MAX_PRODUCT_RETRIES:
+        if self._product_retries >= type(self).MAX_PRODUCT_RETRIES:
             raise DigikeyRequestBudgetExceeded()
-        self.product_retries += 1
+        object.__setattr__(self, "_product_retries", self._product_retries + 1)
 
     def consume_oauth(self) -> None:
-        if self.oauth_requests >= self.MAX_OAUTH_REQUESTS:
+        if self._oauth_requests >= type(self).MAX_OAUTH_REQUESTS:
             raise DigikeyRequestBudgetExceeded()
-        self.oauth_requests += 1
+        object.__setattr__(self, "_oauth_requests", self._oauth_requests + 1)
 
 
 @dataclass
@@ -203,6 +283,51 @@ def _unique_mapping(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 def _reject_constant(value: str) -> object:
     raise ValueError(f"non-finite JSON constant: {value}")
+
+
+def _check_json_depth(text: str, maximum: int = MAX_JSON_NESTING_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escape = False
+    for character in text:
+        if escape:
+            escape = False
+            continue
+        if in_string:
+            if character == "\\":
+                escape = True
+            elif character == '"':
+                in_string = False
+            continue
+        if character == '"':
+            in_string = True
+        elif character in "[{":
+            depth += 1
+            if depth > maximum:
+                raise ValueError("JSON nesting too deep")
+        elif character in "]}":
+            depth -= 1
+
+
+def _parse_bounded_int(value: str) -> int:
+    stripped = value.lstrip("-+")
+    digits = stripped.lstrip("0") or "0"
+    if len(digits) > MAX_NUMERIC_MANTISSA_DIGITS:
+        raise ValueError("integer mantissa too large")
+    return int(value)
+
+
+def _parse_bounded_decimal(value: str) -> Decimal:
+    match = re.fullmatch(r"[+-]?(\d+(?:\.\d*)?|\.\d+)([eE][+-]?(\d+))?", value)
+    if not match:
+        raise ValueError("invalid number")
+    mantissa_digits = sum(1 for character in match.group(1) if character.isdigit())
+    if mantissa_digits > MAX_NUMERIC_MANTISSA_DIGITS:
+        raise ValueError("numeric mantissa too large")
+    exponent_group = match.group(3)
+    if exponent_group is not None and abs(int(exponent_group)) > MAX_NUMERIC_EXPONENT_ABS:
+        raise ValueError("numeric exponent too large")
+    return Decimal(value)
 
 
 def validate_product_number(value: str) -> str:
@@ -375,9 +500,27 @@ class DigikeyClient:
     ) -> None:
         evidence = _quota_evidence(headers, operation)
         budget.quota_observations.append(evidence)
+        if (
+            evidence.rate_remaining == 0
+            or evidence.burst_remaining == 0
+            or evidence.retry_after is not None
+            and (
+                # 429 is handled by caller; retry-after header alone is not exhaustion.
+                False
+            )
+        ):
+            budget.quota_exhausted = True
+            self._quota_exhausted = True
+
+    def _record_quota(
+        self, headers: httpx2.Headers, budget: RequestBudget, operation: DigikeyEndpoint
+    ) -> DigikeyQuotaEvidenceV1:
+        evidence = _quota_evidence(headers, operation)
+        budget.quota_observations.append(evidence)
         if evidence.rate_remaining == 0 or evidence.burst_remaining == 0:
             budget.quota_exhausted = True
             self._quota_exhausted = True
+        return evidence
 
     def _send(
         self,
@@ -396,10 +539,21 @@ class DigikeyClient:
         http = self._get_http()
         if operation not in budget.attempted_endpoints:
             budget.attempted_endpoints.append(operation)
+        status: int | None = None
+        response_headers: httpx2.Headers | None = None
+        transport_failure: (
+            tuple[
+                DigikeyClientError,
+                Literal["SUCCESS", "REJECTED", "UNAVAILABLE"],
+                DigikeyDiagnosticReason,
+            ]
+            | None
+        ) = None
         try:
             with http.stream(method, path, headers=headers, data=data, params=params) as response:
                 status = response.status_code
                 response_headers = response.headers
+                self._record_quota(response_headers, budget, operation)
                 if 300 <= status < 400:
                     self._emit(operation, status, "REJECTED", "REDIRECT_REJECTED", response_headers)
                     raise DigikeyRedirectRejected()
@@ -422,15 +576,20 @@ class DigikeyClient:
                         )
                         raise DigikeyResponseTooLarge()
                     chunks.append(chunk)
+        except (DigikeyRedirectRejected, DigikeyResponseTooLarge):
+            raise
         except httpx2.TimeoutException:
-            self._emit(operation, None, "UNAVAILABLE", "TIMEOUT")
-            raise DigikeyTimeout() from None
+            transport_failure = (DigikeyTimeout(), "UNAVAILABLE", "TIMEOUT")
         except httpx2.DecodingError:
-            self._emit(operation, None, "REJECTED", "INVALID_RESPONSE")
-            raise DigikeyInvalidResponse() from None
+            transport_failure = (DigikeyInvalidResponse(), "REJECTED", "INVALID_RESPONSE")
         except httpx2.RequestError:
-            self._emit(operation, None, "UNAVAILABLE", "TRANSPORT_UNAVAILABLE")
-            raise DigikeyUnavailable() from None
+            transport_failure = (DigikeyUnavailable(), "UNAVAILABLE", "TRANSPORT_UNAVAILABLE")
+        if transport_failure is not None:
+            error, outcome, reason = transport_failure
+            self._emit(operation, status, outcome, reason, response_headers)
+            raise error
+        assert status is not None
+        assert response_headers is not None
         return status, response_headers, b"".join(chunks)
 
     def _classify_failure(
@@ -457,29 +616,44 @@ class DigikeyClient:
         self._emit(operation, status, "REJECTED", "UNEXPECTED_HTTP_STATUS", headers)
         raise DigikeyUnexpectedStatus(status)
 
-    def _parse_json(self, body: bytes, operation: DigikeyEndpoint) -> object:
+    def _parse_json(self, body: bytes) -> object:
+        decode_failure: DigikeyInvalidResponse | None = None
         try:
             text = body.decode("utf-8")
+        except UnicodeDecodeError:
+            decode_failure = DigikeyInvalidResponse()
+        if decode_failure is not None:
+            raise decode_failure
+
+        parse_failure: DigikeyInvalidResponse | None = None
+        try:
+            _check_json_depth(text)
             return json.loads(
                 text,
                 object_pairs_hook=_unique_mapping,
-                parse_float=Decimal,
+                parse_int=_parse_bounded_int,
+                parse_float=_parse_bounded_decimal,
                 parse_constant=_reject_constant,
             )
-        except (UnicodeDecodeError, ValueError):
-            self._emit(operation, None, "REJECTED", "INVALID_RESPONSE")
-            raise DigikeyInvalidResponse() from None
+        except (RecursionError, ValueError, OverflowError):
+            parse_failure = DigikeyInvalidResponse()
+        if parse_failure is not None:
+            raise parse_failure
+        raise DigikeyInvalidResponse()  # pragma: no cover - defensive
 
     def _access_token(self, budget: RequestBudget) -> str:
         token = self._token
         if token is not None and self._clock() < token.expires_at:
             return token.value
+        if self._quota_exhausted or budget.quota_exhausted:
+            raise DigikeyQuotaExhausted()
         budget.consume_oauth()
         form = {
             "grant_type": "client_credentials",
             "client_id": self._settings.client_id.get_secret_value(),
             "client_secret": self._settings.client_secret.get_secret_value(),
         }
+        request_start = self._clock()
         status, headers, body = self._send(
             "POST",
             TOKEN_PATH,
@@ -488,20 +662,27 @@ class DigikeyClient:
             headers={"Accept": "application/json"},
             data=form,
         )
-        self._note_quota(headers, budget, "OAUTH2_TOKEN")
         if status != 200:
             self._classify_failure(status, headers, "OAUTH2_TOKEN", budget)
+        parse_failure: DigikeyInvalidResponse | None = None
         try:
-            parsed = DigikeyTokenResponseV1.model_validate(self._parse_json(body, "OAUTH2_TOKEN"))
-        except ValidationError:
+            parsed = DigikeyTokenResponseV1.model_validate(self._parse_json(body))
+        except (DigikeyInvalidResponse, ValidationError):
+            parse_failure = DigikeyInvalidResponse()
+        if parse_failure is not None:
             self._emit("OAUTH2_TOKEN", status, "REJECTED", "INVALID_RESPONSE", headers)
-            raise DigikeyInvalidResponse() from None
-        if parsed.expires_in <= TOKEN_EXPIRY_SAFETY_SECONDS:
+            raise parse_failure
+        expires_in = parsed.expires_in
+        if expires_in <= TOKEN_EXPIRY_SAFETY_SECONDS or expires_in > MAX_PROVIDER_INTEGER:
+            self._emit("OAUTH2_TOKEN", status, "REJECTED", "INVALID_RESPONSE", headers)
+            raise DigikeyInvalidResponse()
+        deadline = request_start + expires_in - TOKEN_EXPIRY_SAFETY_SECONDS
+        if self._clock() >= deadline:
             self._emit("OAUTH2_TOKEN", status, "REJECTED", "INVALID_RESPONSE", headers)
             raise DigikeyInvalidResponse()
         self._token = _AccessToken(
             value=parsed.access_token.get_secret_value(),
-            expires_at=self._clock() + parsed.expires_in - TOKEN_EXPIRY_SAFETY_SECONDS,
+            expires_at=deadline,
         )
         self._emit("OAUTH2_TOKEN", status, "SUCCESS", "OK", headers)
         return self._token.value
@@ -531,7 +712,6 @@ class DigikeyClient:
             headers=self._product_headers(token),
             params=params,
         )
-        self._note_quota(headers, budget, operation)
         if status == 401:
             self._emit(operation, status, "REJECTED", "UNAUTHORIZED", headers)
             if self._quota_exhausted or budget.quota_exhausted:
@@ -549,14 +729,16 @@ class DigikeyClient:
                 headers=self._product_headers(token),
                 params=params,
             )
-            self._note_quota(headers, budget, operation)
         if status != 200:
             self._classify_failure(status, headers, operation, budget)
+        parse_failure: DigikeyInvalidResponse | None = None
         try:
-            payload = model.model_validate(self._parse_json(body, operation))
-        except ValidationError:
+            payload = model.model_validate(self._parse_json(body))
+        except (DigikeyInvalidResponse, ValidationError):
+            parse_failure = DigikeyInvalidResponse()
+        if parse_failure is not None:
             self._emit(operation, status, "REJECTED", "INVALID_RESPONSE", headers)
-            raise DigikeyInvalidResponse() from None
+            raise parse_failure
         self._emit(operation, status, "SUCCESS", "OK", headers)
         return DigikeyResponse(status_code=status, payload=payload)
 

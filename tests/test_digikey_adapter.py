@@ -696,7 +696,9 @@ def test_missing_pricing_identity_is_missing_evidence(removed: str, reason: str)
     pricing = pricing_payload()
     del only_pricing_product(pricing)[removed]
     observation = run(make_request(), Supplier(pricing=pricing))
-    assert observation.outcome == "MISMATCH"
+    # R2-H: a missing identity field means the record could belong to the
+    # requested part, so the adapter must not claim an exhaustive negative.
+    assert observation.outcome == "HOLD"
     assert reason in observation.reasons
 
 
@@ -836,9 +838,11 @@ def test_valid_matched_observation_serializes_and_revalidates() -> None:
     observation = matched_observation()
     assert DigikeyObservationV1.model_validate(observation.model_dump()) == observation
     # JSON mode keeps exact Decimal evidence as strings rather than lossy
-    # binary floats; strict JSON ingress deliberately rejects numeric strings.
+    # binary floats. R2-J: strict JSON ingress accepts the canonical decimal
+    # string form for normalized observation money fields only.
     encoded = observation.model_dump_json()
     assert '"unit_price":"0.0123"' in encoded
+    assert DigikeyObservationV1.model_validate_json(encoded) == observation
 
 
 _MATCHED_MUTATIONS: list[tuple[str, object]] = [
@@ -875,6 +879,7 @@ def test_alias_on_an_unrelated_product_is_not_attributed() -> None:
     unrelated = pricing_product(
         Manufacturer={"Id": 2, "Name": "Other Manufacturer"},
         OtherNames=[HISTORICAL_SKU],
+        ProductVariations=[pricing_variation(DigiKeyProductNumber=OTHER_SKU)],
     )
     pricing["ProductPricings"] = [exact, unrelated]
     pricing["ProductsCount"] = 2
@@ -1007,3 +1012,64 @@ def test_mutated_package_name_never_matches(mutated: str) -> None:
 @given(_MUTATED_TEXT.filter(lambda value: value != SKU))
 def test_mutated_explicit_required_sku_never_matches(mutated: str) -> None:
     assert_not_matched(run(make_request(required_sku=mutated), Supplier()))
+
+
+# --------------------------------------------------------------------------- R2 regression contracts
+
+
+def test_r2e_same_sku_conflict_across_products_is_not_selected() -> None:
+    bad = pricing_product(
+        Manufacturer={"Id": 2, "Name": "Other Manufacturer"},
+        ProductVariations=[pricing_variation(PackageType={"Id": 3, "Name": "Tape & Reel (TR)"})],
+    )
+    pricing = pricing_payload(products=[pricing_product(), bad], products_count=2)
+    observation = run(make_request(required_sku=SKU), Supplier(pricing=pricing))
+    assert observation.outcome != "MATCHED"
+    assert observation.selected_current_sku is None
+
+
+def test_r2f_catalog_dot_segment_is_rejected() -> None:
+    bad = PRODUCT_URL.rsplit("/", 1)[0] + "/../" + CATALOG_ID
+    pricing = pricing_payload()
+    only_pricing_product(pricing)["ProductUrl"] = bad
+    details = details_payload()
+    only_details_product(details)["ProductUrl"] = bad
+    observation = run(make_request(), Supplier(pricing=pricing, details=details))
+    assert observation.outcome != "MATCHED"
+    assert observation.catalog_identity != "CONFIRMED"
+
+
+def test_r2g_pricing_end_of_life_is_preserved_and_conflicts_active_status() -> None:
+    pricing = pricing_payload()
+    only_pricing_product(pricing)["IsEndOfLife"] = True
+    observation = run(make_request(), Supplier(pricing=pricing))
+    assert observation.outcome == "HOLD"
+    assert "LIFECYCLE_CONFLICT" in observation.reasons
+    assert observation.pricing_is_end_of_life is True
+
+
+def test_r2h_incomplete_empty_search_is_not_exhaustive_negative() -> None:
+    pricing = pricing_payload(
+        products=[],
+        products_count=0,
+        filters={"IsInStock": True, "ExcludeMarketplace": False, "ExcludeTariff": False},
+    )
+    observation = run(make_request(), Supplier(pricing=pricing))
+    assert observation.outcome == "HOLD"
+    assert observation.available_quantity is None
+
+
+def test_r2i_observation_rejects_quota_for_unattempted_endpoint() -> None:
+    payload = matched_observation().model_dump()
+    payload["endpoint_provenance"] = ["PRODUCT_PRICING", "PRODUCT_DETAILS"]
+    payload["quota_evidence"].append({"operation": "OAUTH2_TOKEN", "rate_remaining": 1})
+    with pytest.raises(ValidationError):
+        DigikeyObservationV1.model_validate(payload)
+
+
+def test_r2j_observation_json_roundtrip_preserves_decimal() -> None:
+    observation = matched_observation()
+    encoded = observation.model_dump_json()
+    restored = DigikeyObservationV1.model_validate_json(encoded)
+    assert restored == observation
+    assert restored.standard_pricing[0].unit_price == Decimal("0.0123")

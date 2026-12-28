@@ -51,6 +51,7 @@ from .models import (
     DigikeyReasonCode,
     DigikeySearchLocaleV1,
     DigikeySettingsUsedV1,
+    parse_digikey_product_url,
 )
 
 _SUPPORTED_LOCALE = ("US", "en", "USD")
@@ -100,6 +101,7 @@ class _ObservationFields(_RequiredObservationFields, total=False):
     product_end_of_life: bool | None
     pricing_is_discontinued: bool | None
     pricing_is_obsolete: bool | None
+    pricing_is_end_of_life: bool | None
     manufacturer_lead_weeks: str | None
     product_url: str | None
     datasheet_url: str | None
@@ -242,36 +244,8 @@ class _CatalogIdentity:
 
 def _catalog_identity(url: str | None) -> _CatalogIdentity:
     """Validate a documented DigiKey product URL before extracting its catalog ID."""
-    if url is None:
-        return _CatalogIdentity("MISSING")
-    try:
-        parsed = urlsplit(url)
-        host = parsed.hostname
-        port = parsed.port
-    except ValueError:
-        return _CatalogIdentity("MALFORMED")
-    if (
-        parsed.scheme != "https"
-        or host not in ("www.digikey.com", "digikey.com")
-        or parsed.username is not None
-        or parsed.password is not None
-        or port not in (None, 443)
-    ):
-        return _CatalogIdentity("MALFORMED")
-    segments = [segment for segment in parsed.path.split("/") if segment]
-    if len(segments) < 4 or segments[0] != "product-detail":
-        return _CatalogIdentity("MALFORMED")
-    catalog = segments[-1]
-    if (
-        len(catalog) > _MAX_CATALOG_IDENTIFIER_LENGTH
-        or not catalog.isascii()
-        or not catalog.isdigit()
-    ):
-        return _CatalogIdentity("MALFORMED")
-    item_id = int(catalog)
-    if item_id <= 0:
-        return _CatalogIdentity("MALFORMED")
-    return _CatalogIdentity("VALID", item_id)
+    identity = parse_digikey_product_url(url)
+    return _CatalogIdentity(identity.kind, identity.item_id)
 
 
 def _https_url(value: str | None) -> str | None:
@@ -359,10 +333,66 @@ def _alias_evidence(
 
 @dataclass(frozen=True)
 class _Selection:
-    outcome: Literal["ELIGIBLE", "NO_MATCH", "MISMATCH", "AMBIGUOUS", "HOLD"]
+    outcome: Literal["ELIGIBLE", "NO_MATCH", "MISMATCH", "AMBIGUOUS", "HOLD", "CONFLICT"]
     reasons: tuple[DigikeyReasonCode, ...] = ()
     product: DigikeyProductPricingV1 | None = None
     variation: DigikeyPricingVariationV1 | None = None
+
+
+def _sku_conflict_reasons(
+    pricing: DigikeyPricingResponseV1,
+    request: DigikeyGapRequestV1,
+    *,
+    sku: str,
+) -> list[DigikeyReasonCode]:
+    requirement = request.gap.requirement
+    matches: list[tuple[DigikeyProductPricingV1, DigikeyPricingVariationV1]] = []
+    for product in pricing.ProductPricings:
+        for variation in product.ProductVariations or []:
+            if _evidence_text(variation.DigiKeyProductNumber) == sku:
+                matches.append((product, variation))
+    if len(matches) <= 1:
+        return []
+    reasons: list[DigikeyReasonCode] = []
+    manufacturers = {
+        _evidence_text(product.Manufacturer.Name) if product.Manufacturer is not None else None
+        for product, _ in matches
+    }
+    manufacturer_ids = {
+        product.Manufacturer.Id
+        for product, _ in matches
+        if product.Manufacturer is not None and product.Manufacturer.Id is not None
+    }
+    mpns = {_evidence_text(product.ManufacturerProductNumber) for product, _ in matches}
+    packages = {
+        _evidence_text(variation.PackageType.Name) if variation.PackageType is not None else None
+        for _, variation in matches
+    }
+    package_ids = {
+        variation.PackageType.Id
+        for _, variation in matches
+        if variation.PackageType is not None and variation.PackageType.Id is not None
+    }
+    catalog_ids: set[int] = set()
+    for product, _ in matches:
+        identity = _catalog_identity(product.ProductUrl)
+        if identity.kind == "VALID" and identity.item_id is not None:
+            catalog_ids.add(identity.item_id)
+        elif identity.kind == "MALFORMED":
+            reasons.append("CATALOG_IDENTITY_MALFORMED")
+    if len(manufacturers) > 1 or manufacturers != {requirement.part.manufacturer}:
+        reasons.append("MANUFACTURER_MISMATCH")
+    if len(manufacturer_ids) > 1:
+        reasons.append("MANUFACTURER_MISMATCH")
+    if len(mpns) > 1 or mpns != {requirement.part.mpn}:
+        reasons.append("MPN_MISMATCH")
+    if len(packages) > 1:
+        reasons.append("PACKAGING_MISMATCH")
+    if len(package_ids) > 1:
+        reasons.append("PACKAGING_MISMATCH")
+    if len(catalog_ids) > 1:
+        reasons.append("CATALOG_IDENTITY_MISMATCH")
+    return _dedupe(reasons)
 
 
 def _select_variation(
@@ -375,36 +405,55 @@ def _select_variation(
     if not pricing.ProductPricings:
         return _Selection("NO_MATCH", ("EMPTY_SEARCH",))
 
+    if required_sku is not None:
+        conflict_reasons = _sku_conflict_reasons(pricing, request, sku=required_sku)
+        if conflict_reasons:
+            return _Selection("CONFLICT", tuple(conflict_reasons))
+
     identity_reasons: list[DigikeyReasonCode] = []
     identity_products: list[DigikeyProductPricingV1] = []
+    potentially_eligible_missing_identity = False
     for product in pricing.ProductPricings:
         name = product.Manufacturer.Name if product.Manufacturer is not None else None
-        identified = True
-        if name is None:
+        manufacturer_known_wrong = name is not None and name != manufacturer
+        manufacturer_missing = name is None
+        mpn_known_wrong = (
+            product.ManufacturerProductNumber is not None
+            and product.ManufacturerProductNumber != mpn
+        )
+        mpn_missing = product.ManufacturerProductNumber is None
+
+        if manufacturer_missing:
             identity_reasons.append("MANUFACTURER_MISSING")
-            identified = False
-        elif name != manufacturer:
+        elif manufacturer_known_wrong:
             identity_reasons.append("MANUFACTURER_MISMATCH")
-            identified = False
-        if product.ManufacturerProductNumber is None:
+        if mpn_missing:
             identity_reasons.append("MPN_MISSING")
-            identified = False
-        elif product.ManufacturerProductNumber != mpn:
+        elif mpn_known_wrong:
             identity_reasons.append("MPN_MISMATCH")
-            identified = False
-        if identified:
+
+        definitively_ineligible = manufacturer_known_wrong or mpn_known_wrong
+        if not definitively_ineligible and not manufacturer_missing and not mpn_missing:
             identity_products.append(product)
+        elif not definitively_ineligible and (manufacturer_missing or mpn_missing):
+            potentially_eligible_missing_identity = True
     if not identity_products:
-        reasons = tuple(identity_reasons) or ("NO_ELIGIBLE_VARIATION",)
-        return _Selection("MISMATCH", reasons)
+        reasons = _dedupe(identity_reasons) or ["NO_ELIGIBLE_VARIATION"]
+        if potentially_eligible_missing_identity:
+            return _Selection("HOLD", tuple(reasons))
+        return _Selection("MISMATCH", tuple(reasons))
+    if potentially_eligible_missing_identity:
+        return _Selection("HOLD", tuple(_dedupe(identity_reasons)))
 
     eligible: list[tuple[DigikeyProductPricingV1, DigikeyPricingVariationV1]] = []
     variation_reasons: list[DigikeyReasonCode] = []
+    potentially_eligible_missing_variation = False
     for product in identity_products:
         for variation in product.ProductVariations or []:
             package = variation.PackageType.Name if variation.PackageType is not None else None
             if package is None:
                 variation_reasons.append("PACKAGING_MISSING")
+                potentially_eligible_missing_variation = True
                 continue
             if package not in _CUT_TAPE_NAMES:
                 variation_reasons.append("PACKAGING_MISMATCH")
@@ -417,30 +466,75 @@ def _select_variation(
                     if variation.DigiKeyProductNumber is None
                     else "INVALID_SKU"
                 )
+                if variation.DigiKeyProductNumber is None:
+                    potentially_eligible_missing_variation = True
                 continue
             if required_sku is not None and sku != required_sku:
                 variation_reasons.append("REQUIRED_SKU_MISMATCH")
                 continue
             eligible.append((product, variation))
+    if potentially_eligible_missing_variation and eligible:
+        return _Selection("HOLD", tuple(_dedupe(variation_reasons)))
     if len(eligible) > 1:
         return _Selection("AMBIGUOUS", ("MULTIPLE_ELIGIBLE_VARIATIONS",))
     if len(eligible) == 1:
         product, variation = eligible[0]
+        selected_sku = _evidence_text(variation.DigiKeyProductNumber)
+        if selected_sku is not None:
+            conflict_reasons = _sku_conflict_reasons(pricing, request, sku=selected_sku)
+            if conflict_reasons:
+                return _Selection("CONFLICT", tuple(conflict_reasons))
         return _Selection("ELIGIBLE", (), product, variation)
     mismatch = any(
         reason in variation_reasons for reason in ("PACKAGING_MISMATCH", "REQUIRED_SKU_MISMATCH")
     )
+    if potentially_eligible_missing_variation:
+        return _Selection("HOLD", tuple(_dedupe(variation_reasons)) or ("NO_ELIGIBLE_VARIATION",))
     outcome: Literal["MISMATCH", "HOLD"] = "MISMATCH" if mismatch else "HOLD"
     return _Selection(outcome, tuple(_dedupe(variation_reasons)) or ("NO_ELIGIBLE_VARIATION",))
 
 
 def _lifecycle_conflict(
     status: str | None,
-    *flags: bool | None,
+    *,
+    details_discontinued: bool | None,
+    details_end_of_life: bool | None,
+    pricing_discontinued: bool | None,
+    pricing_obsolete: bool | None,
+    pricing_end_of_life: bool | None,
 ) -> bool:
-    if status is None or status.strip().lower() != "active":
-        return False
-    return any(flag is True for flag in flags)
+    if (
+        details_discontinued is not None
+        and pricing_discontinued is not None
+        and details_discontinued != pricing_discontinued
+    ):
+        return True
+    if (
+        details_end_of_life is not None
+        and pricing_end_of_life is not None
+        and details_end_of_life != pricing_end_of_life
+    ):
+        return True
+    status_text = _evidence_text(status)
+    normalized = status_text.lower() if status_text is not None else None
+    if normalized == "active":
+        return any(
+            flag is True
+            for flag in (
+                details_discontinued,
+                details_end_of_life,
+                pricing_discontinued,
+                pricing_obsolete,
+                pricing_end_of_life,
+            )
+        )
+    if normalized == "discontinued":
+        if details_discontinued is False or pricing_discontinued is False:
+            return True
+    if normalized in {"end of life", "end-of-life", "eol"}:
+        if details_end_of_life is False or pricing_end_of_life is False:
+            return True
+    return False
 
 
 def _failure(
@@ -556,7 +650,16 @@ def resolve_gap(request: DigikeyGapRequestV1, client: DigikeyClient) -> DigikeyO
         pricing, validated, selection.product
     )
     if selection.outcome != "ELIGIBLE":
-        return builder.observe(selection.outcome, selection.reasons)
+        outcome = selection.outcome
+        if outcome in ("NO_MATCH", "MISMATCH"):
+            exhaustive = builder.coverage == "COMPLETE" and not {
+                "APPLIED_FILTER_CONFLICT",
+                "APPLIED_FILTER_UNKNOWN",
+                "TARIFF_FILTER_UNKNOWN",
+            }.intersection(builder.reasons)
+            if not exhaustive:
+                outcome = "HOLD"
+        return builder.observe(outcome, selection.reasons)
 
     selected_product = selection.product
     selected_variation = selection.variation
@@ -637,6 +740,9 @@ def resolve_gap(request: DigikeyGapRequestV1, client: DigikeyClient) -> DigikeyO
     builder.fields["catalog_item_id"] = (
         pricing_catalog.item_id if catalog_identity == "CONFIRMED" else None
     )
+    product_url = _digikey_product_url(product.ProductUrl)
+    if product_url is not None:
+        builder.fields["product_url"] = product_url
     if catalog_identity == "MISMATCH":
         conflicts.append("CATALOG_IDENTITY_MISMATCH")
     if conflicts:
@@ -654,12 +760,14 @@ def resolve_gap(request: DigikeyGapRequestV1, client: DigikeyClient) -> DigikeyO
     builder.fields["product_end_of_life"] = product.EndOfLife
     builder.fields["pricing_is_discontinued"] = selected_product.IsDiscontinued
     builder.fields["pricing_is_obsolete"] = selected_product.IsObsolete
+    builder.fields["pricing_is_end_of_life"] = selected_product.IsEndOfLife
     if _lifecycle_conflict(
         lifecycle_status,
-        product.Discontinued,
-        product.EndOfLife,
-        selected_product.IsDiscontinued,
-        selected_product.IsObsolete,
+        details_discontinued=product.Discontinued,
+        details_end_of_life=product.EndOfLife,
+        pricing_discontinued=selected_product.IsDiscontinued,
+        pricing_obsolete=selected_product.IsObsolete,
+        pricing_end_of_life=selected_product.IsEndOfLife,
     ):
         return builder.observe("HOLD", ("LIFECYCLE_CONFLICT",))
 
