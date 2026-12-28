@@ -1,0 +1,1009 @@
+"""Controls for uncovered-inventory-gap resolution through the DigiKey adapter.
+
+The adapter is exercised end to end over ``httpx2.MockTransport`` with invented
+synthetic payloads. No production response, credential or commercial value is
+copied here, and no network request leaves the process.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import logging
+import re
+from dataclasses import dataclass, field
+from decimal import Decimal
+from typing import get_args
+
+import httpx2
+import pytest
+from hypothesis import given
+from hypothesis import settings as hypothesis_settings
+from hypothesis import strategies as st
+from pydantic import ValidationError
+
+from circuit_ci.core.sourcing import (
+    InventoryGapV1,
+    InventoryRequirementV1,
+    ObservationSourceKind,
+    SearchObservationV1,
+    SourcingReportV1,
+)
+from circuit_ci.providers.digikey.adapter import resolve_gap
+from circuit_ci.providers.digikey.client import DigikeyClient
+from circuit_ci.providers.digikey.models import (
+    DigikeyGapRequestV1,
+    DigikeyObservationV1,
+    DigikeySettings,
+)
+
+MANUFACTURER = "Fixture Manufacturer"
+MPN = "FIXTURE-MPN-1"
+SKU = "111-ND"
+OTHER_SKU = "222-ND"
+HISTORICAL_SKU = "FIXTURE-HISTORICAL"
+CATALOG_ID = "1234567"
+PRODUCT_URL = "https://www.digikey.com/product-detail/en/fixture-parts/FIXTURE-MPN-1/111-ND/1234567"
+DATASHEET_URL = "https://www.digikey.com/en/datasheets/fixture.pdf"
+LOCALE = {"Site": "US", "Language": "en", "Currency": "USD"}
+CUT_TAPE = "Cut Tape (CT)"
+
+_DECIMAL_MARKER = "@@EXACT@@"
+
+
+def _json_default(value: object) -> str:
+    if isinstance(value, Decimal):
+        return f"{_DECIMAL_MARKER}{value}{_DECIMAL_MARKER}"
+    raise TypeError(f"unsupported synthetic value {type(value)!r}")
+
+
+def encode(payload: object) -> str:
+    """Serialize synthetic payloads while keeping Decimal evidence exact."""
+    text = json.dumps(payload, default=_json_default)
+    return re.sub(rf'"{_DECIMAL_MARKER}([^"]+){_DECIMAL_MARKER}"', r"\1", text)
+
+
+def json_response(payload: object, status: int = 200) -> httpx2.Response:
+    return httpx2.Response(status, text=encode(payload))
+
+
+def price_tier(quantity: int, unit: str, total: str | None = None) -> dict[str, object]:
+    tier: dict[str, object] = {"BreakQuantity": quantity, "UnitPrice": Decimal(unit)}
+    if total is not None:
+        tier["TotalPrice"] = Decimal(total)
+    return tier
+
+
+def pricing_variation(**overrides: object) -> dict[str, object]:
+    variation: dict[str, object] = {
+        "DigiKeyProductNumber": SKU,
+        "PackageType": {"Id": 2, "Name": CUT_TAPE},
+        "QuantityAvailableforPackageType": 500,
+        "MinimumOrderQuantity": 1,
+        "MaxQuantityForDistribution": 500,
+        "MarketPlace": False,
+        "IsTariffActive": False,
+        "StandardPricing": [price_tier(1, "0.0123"), price_tier(10, "0.0100")],
+    }
+    variation.update(overrides)
+    return variation
+
+
+def pricing_product(**overrides: object) -> dict[str, object]:
+    product: dict[str, object] = {
+        "ManufacturerProductNumber": MPN,
+        "Manufacturer": {"Id": 1, "Name": MANUFACTURER},
+        "Description": {"ProductDescription": "Fixture connector"},
+        "QuantityAvailable": 500,
+        "ProductUrl": PRODUCT_URL,
+        "OtherNames": [HISTORICAL_SKU],
+        "ProductVariations": [pricing_variation()],
+    }
+    product.update(overrides)
+    return product
+
+
+def pricing_payload(
+    *,
+    products: list[dict[str, object]] | None = None,
+    products_count: int = 1,
+    locale: dict[str, str] | None | object = LOCALE,
+    filters: dict[str, object] | None | object = {
+        "IsInStock": False,
+        "ExcludeMarketplace": False,
+        "ExcludeTariff": False,
+    },
+) -> dict[str, object]:
+    used: dict[str, object] = {}
+    if locale is not _OMIT:
+        used["SearchLocale"] = locale
+    if filters is not _OMIT:
+        used["Filters"] = filters
+    return {
+        "ProductPricings": [pricing_product()] if products is None else products,
+        "ProductsCount": products_count,
+        "SettingsUsed": used,
+    }
+
+
+def details_variation(**overrides: object) -> dict[str, object]:
+    variation: dict[str, object] = {
+        "DigiKeyProductNumber": SKU,
+        "PackageType": {"Id": 2, "Name": CUT_TAPE},
+        "Supplier": {"Id": 1, "Name": "DigiKey"},
+        "StandardPricing": [price_tier(1, "0.0123"), price_tier(10, "0.0100")],
+        "MarketPlace": False,
+        "TariffActive": False,
+        "QuantityAvailableforPackageType": 500,
+        "MinimumOrderQuantity": 1,
+        "MaxQuantityForDistribution": 500,
+        "StandardPackage": 100,
+    }
+    variation.update(overrides)
+    return variation
+
+
+def details_payload(
+    *,
+    product: dict[str, object] | None = None,
+    locale: dict[str, str] | None | object = LOCALE,
+) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "Product": product
+        if product is not None
+        else {
+            "ManufacturerProductNumber": MPN,
+            "Manufacturer": {"Id": 1, "Name": MANUFACTURER},
+            "ProductUrl": PRODUCT_URL,
+            "DatasheetUrl": DATASHEET_URL,
+            "ManufacturerLeadWeeks": "10",
+            "ProductStatus": {"Id": 0, "Status": "Active"},
+            "ProductVariations": [details_variation()],
+        }
+    }
+    if locale is not _OMIT:
+        payload["SearchLocaleUsed"] = locale
+    return payload
+
+
+class _Omit:
+    pass
+
+
+_OMIT = _Omit()
+
+
+def only_pricing_product(payload: dict[str, object]) -> dict[str, object]:
+    products = payload["ProductPricings"]
+    assert isinstance(products, list) and products
+    product = products[0]
+    assert isinstance(product, dict)
+    return product
+
+
+def only_pricing_variation(payload: dict[str, object]) -> dict[str, object]:
+    variations = only_pricing_product(payload)["ProductVariations"]
+    assert isinstance(variations, list) and variations
+    variation = variations[0]
+    assert isinstance(variation, dict)
+    return variation
+
+
+def only_details_product(payload: dict[str, object]) -> dict[str, object]:
+    product = payload["Product"]
+    assert isinstance(product, dict)
+    return product
+
+
+def only_details_variation(payload: dict[str, object]) -> dict[str, object]:
+    variations = only_details_product(payload)["ProductVariations"]
+    assert isinstance(variations, list) and variations
+    variation = variations[0]
+    assert isinstance(variation, dict)
+    return variation
+
+
+def token_response() -> httpx2.Response:
+    return httpx2.Response(
+        200,
+        json={"access_token": "fixture-token", "token_type": "Bearer", "expires_in": 300},
+    )
+
+
+@dataclass
+class Supplier:
+    """Serve synthetic pricing/details payloads and record request order."""
+
+    pricing: object = _OMIT
+    details: object = _OMIT
+    requests: list[httpx2.Request] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if self.pricing is _OMIT:
+            self.pricing = pricing_payload()
+        if self.details is _OMIT:
+            self.details = details_payload()
+
+    def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        self.requests.append(request)
+        if request.url.path == "/v1/oauth2/token":
+            return token_response()
+        if request.url.path.endswith("/pricing"):
+            return self._respond(self.pricing)
+        if request.url.path.endswith("/productdetails"):
+            return self._respond(self.details)
+        raise AssertionError(f"unexpected request path {request.url.path}")
+
+    @staticmethod
+    def _respond(value: object) -> httpx2.Response:
+        if isinstance(value, httpx2.Response):
+            return value
+        if isinstance(value, Exception):
+            raise value
+        return json_response(value)
+
+    @property
+    def paths(self) -> list[str]:
+        return [request.url.path for request in self.requests]
+
+    def count(self, suffix: str) -> int:
+        return sum(1 for path in self.paths if path.endswith(suffix))
+
+
+def settings() -> DigikeySettings:
+    return DigikeySettings(
+        client_id="fixture-client", client_secret="fixture-secret", account_id="fixture-account"
+    )
+
+
+def run(request: DigikeyGapRequestV1, supplier: Supplier) -> DigikeyObservationV1:
+    with DigikeyClient(settings(), transport=httpx2.MockTransport(supplier)) as client:
+        return resolve_gap(request, client)
+
+
+def make_gap(
+    *,
+    uncovered: int = 2,
+    manufacturer: str = MANUFACTURER,
+    mpn: str = MPN,
+    required: int = 2,
+    spare: int = 0,
+) -> InventoryGapV1:
+    allocated = required + spare - uncovered
+    assert allocated >= 0
+    requirement = InventoryRequirementV1.model_validate(
+        {
+            "requirement_id": "req-fixture-1",
+            "part": {"manufacturer": manufacturer, "mpn": mpn},
+            "required_revision": None,
+            "required_qty": required,
+            "spare_qty": spare,
+        }
+    )
+    return InventoryGapV1(
+        requirement=requirement,
+        allocated_unit_ids=[f"unit-{index}" for index in range(allocated)],
+        uncovered_qty=uncovered,
+    )
+
+
+def make_request(
+    *,
+    gap: InventoryGapV1 | None = None,
+    packaging: str = "CUT_TAPE",
+    required_sku: str | None = None,
+    historical_sku: str | None = None,
+) -> DigikeyGapRequestV1:
+    return DigikeyGapRequestV1.model_validate(
+        {
+            "request_version": "v1",
+            "gap": gap if gap is not None else make_gap(),
+            "requested_packaging": packaging,
+            "required_current_sku": required_sku,
+            "historical_sku_hint": historical_sku,
+        }
+    )
+
+
+def assert_not_matched(observation: DigikeyObservationV1) -> None:
+    assert observation.outcome != "MATCHED"
+    assert observation.selected_current_sku is None
+    assert observation.packaging is None
+
+
+# --------------------------------------------------------------------------- controls
+
+
+def test_zero_inventory_gap_makes_no_http_calls() -> None:
+    supplier = Supplier()
+    observation = run(make_request(gap=make_gap(uncovered=0, required=1)), supplier)
+    assert observation.outcome == "NOT_NEEDED"
+    assert observation.uncovered_qty == 0
+    assert supplier.requests == []
+
+
+def test_unsupported_packaging_is_held_without_calls() -> None:
+    supplier = Supplier()
+    observation = run(make_request(packaging="REEL"), supplier)
+    assert observation.outcome == "HOLD"
+    assert "PACKAGING_UNSUPPORTED" in observation.reasons
+    assert supplier.requests == []
+
+
+def test_valid_uncovered_gap_requests_pricing_then_details() -> None:
+    supplier = Supplier()
+    observation = run(make_request(), supplier)
+    assert observation.outcome == "MATCHED"
+    assert supplier.paths == [
+        "/v1/oauth2/token",
+        f"/products/v4/search/{MPN}/pricing",
+        f"/products/v4/search/{SKU}/productdetails",
+    ]
+    assert dict(supplier.requests[1].url.params) == {
+        "limit": "10",
+        "offset": "0",
+        "inStock": "false",
+        "excludeMarketplace": "false",
+        "excludeTariff": "false",
+    }
+    assert observation.endpoint_provenance == [
+        "OAUTH2_TOKEN",
+        "PRODUCT_PRICING",
+        "PRODUCT_DETAILS",
+    ]
+
+
+def test_supported_exact_sku_binds_pricing_and_details_identity() -> None:
+    observation = run(make_request(), Supplier())
+    assert observation.outcome == "MATCHED"
+    assert observation.requirement_id == "req-fixture-1"
+    assert observation.uncovered_qty == 2
+    assert observation.manufacturer == MANUFACTURER
+    assert observation.mpn == MPN
+    assert observation.selected_current_sku == SKU
+    assert observation.packaging == "CUT_TAPE"
+    assert observation.packaging_name == CUT_TAPE
+    assert observation.provider == "DigiKey"
+    assert observation.supplier_name == "DigiKey"
+    assert observation.observed_manufacturer == MANUFACTURER
+    assert observation.observed_mpn == MPN
+    assert observation.marketplace is False
+    assert observation.tariff_active is False
+    assert (observation.region, observation.language, observation.currency) == ("US", "en", "USD")
+    assert observation.available_quantity == 500
+    assert observation.standard_package_quantity == 100
+    assert observation.minimum_order_quantity == 1
+    assert observation.max_distribution_quantity == 500
+    assert [(tier.break_quantity, tier.unit_price) for tier in observation.standard_pricing] == [
+        (1, Decimal("0.0123")),
+        (10, Decimal("0.0100")),
+    ]
+    assert observation.lifecycle_status == "Active"
+    assert observation.manufacturer_lead_weeks == "10"
+    assert observation.product_url == PRODUCT_URL
+    assert observation.datasheet_url == DATASHEET_URL
+    assert observation.requested_filters.is_in_stock is False
+    assert observation.applied_filters.is_in_stock is False
+    assert observation.coverage == "COMPLETE"
+    assert observation.transport_mode == "MOCK"
+    assert observation.live_procurement_qualified is False
+    assert observation.physical_fit == "UNVERIFIED"
+    assert observation.observed_at.tzinfo is not None
+
+
+def test_wrong_manufacturer_with_identical_mpn_is_rejected() -> None:
+    pricing = pricing_payload()
+    only_pricing_product(pricing)["Manufacturer"] = {"Id": 9, "Name": "Other Manufacturer"}
+    observation = run(make_request(), Supplier(pricing=pricing))
+    assert_not_matched(observation)
+    assert observation.outcome == "MISMATCH"
+
+
+def test_similar_mpn_with_another_suffix_is_rejected() -> None:
+    pricing = pricing_payload()
+    only_pricing_product(pricing)["ManufacturerProductNumber"] = MPN + "0"
+    observation = run(make_request(), Supplier(pricing=pricing))
+    assert_not_matched(observation)
+    assert observation.outcome == "MISMATCH"
+
+
+def test_wrong_package_is_rejected() -> None:
+    pricing = pricing_payload()
+    only_pricing_variation(pricing)["PackageType"] = {"Id": 3, "Name": "Tape & Reel (TR)"}
+    observation = run(make_request(), Supplier(pricing=pricing))
+    assert_not_matched(observation)
+    assert observation.outcome == "MISMATCH"
+    assert "PACKAGING_MISMATCH" in observation.reasons
+
+
+def test_historical_sku_in_other_names_never_becomes_current_sku() -> None:
+    request = make_request(historical_sku=HISTORICAL_SKU)
+    observation = run(request, Supplier())
+    assert observation.outcome == "MATCHED"
+    assert observation.selected_current_sku == SKU
+    assert observation.historical_alias_evidence == "OBSERVED"
+
+    missing_sku = pricing_payload()
+    only_pricing_variation(missing_sku)["DigiKeyProductNumber"] = None
+    held = run(request, Supplier(pricing=missing_sku, details=details_payload()))
+    assert_not_matched(held)
+    assert held.historical_alias_evidence == "OBSERVED"
+    assert held.outcome == "HOLD"
+    assert "CURRENT_SKU_MISSING" in held.reasons
+
+
+def test_explicit_required_sku_mismatch_is_rejected() -> None:
+    observation = run(make_request(required_sku=OTHER_SKU), Supplier())
+    assert_not_matched(observation)
+    assert observation.outcome == "MISMATCH"
+    assert "REQUIRED_SKU_MISMATCH" in observation.reasons
+
+
+def test_multiple_eligible_variations_are_ambiguous() -> None:
+    pricing = pricing_payload()
+    first = only_pricing_variation(pricing)
+    second = copy.deepcopy(first)
+    second["DigiKeyProductNumber"] = OTHER_SKU
+    only_pricing_product(pricing)["ProductVariations"] = [first, second]
+    supplier = Supplier(pricing=pricing)
+    observation = run(make_request(), supplier)
+    assert_not_matched(observation)
+    assert observation.outcome == "AMBIGUOUS"
+    assert "MULTIPLE_ELIGIBLE_VARIATIONS" in observation.reasons
+    assert supplier.count("/productdetails") == 0
+
+
+def test_pricing_details_sku_disagreement_is_rejected() -> None:
+    details = details_payload()
+    only_details_variation(details)["DigiKeyProductNumber"] = OTHER_SKU
+    observation = run(make_request(), Supplier(details=details))
+    assert_not_matched(observation)
+    assert observation.outcome == "CONFLICT"
+    assert "SKU_DISAGREEMENT" in observation.reasons
+
+
+def test_pricing_details_catalog_identity_disagreement_is_rejected() -> None:
+    details = details_payload()
+    only_details_product(details)["ProductUrl"] = (
+        "https://www.digikey.com/product-detail/en/fixture-parts/FIXTURE-MPN-1/111-ND/7654321"
+    )
+    observation = run(make_request(), Supplier(details=details))
+    assert_not_matched(observation)
+    assert observation.outcome == "CONFLICT"
+    assert "CATALOG_IDENTITY_MISMATCH" in observation.reasons
+
+
+def test_wrong_returned_pricing_locale_is_held() -> None:
+    pricing = pricing_payload(locale={"Site": "DE", "Language": "de", "Currency": "EUR"})
+    supplier = Supplier(pricing=pricing)
+    observation = run(make_request(), supplier)
+    assert observation.outcome == "HOLD"
+    assert "LOCALE_MISMATCH" in observation.reasons
+    assert (observation.region, observation.currency) == ("DE", "EUR")
+    assert supplier.count("/productdetails") == 0
+
+
+def test_missing_returned_pricing_locale_is_held() -> None:
+    observation = run(make_request(), Supplier(pricing=pricing_payload(locale=None)))
+    assert observation.outcome == "HOLD"
+    assert "LOCALE_UNKNOWN" in observation.reasons
+
+
+def test_wrong_returned_details_locale_is_held() -> None:
+    details = details_payload(locale={"Site": "GB", "Language": "en", "Currency": "GBP"})
+    observation = run(make_request(), Supplier(details=details))
+    assert observation.outcome == "HOLD"
+    assert "DETAILS_LOCALE_MISMATCH" in observation.reasons
+
+
+def test_omitted_false_valued_filters_remain_unknown() -> None:
+    pricing = pricing_payload(filters=None)
+    observation = run(make_request(), Supplier(pricing=pricing))
+    assert observation.applied_filters.is_in_stock is None
+    assert observation.applied_filters.exclude_marketplace is None
+    assert observation.applied_filters.exclude_tariff is None
+    assert "APPLIED_FILTER_UNKNOWN" in observation.reasons
+    assert "TARIFF_FILTER_UNKNOWN" in observation.reasons
+    assert observation.outcome == "MATCHED"
+
+
+def test_explicit_applied_filter_disagreement_is_preserved() -> None:
+    pricing = pricing_payload(filters={"IsInStock": True, "ExcludeMarketplace": False})
+    observation = run(make_request(), Supplier(pricing=pricing))
+    assert observation.requested_filters.is_in_stock is False
+    assert observation.applied_filters.is_in_stock is True
+    assert "APPLIED_FILTER_CONFLICT" in observation.reasons
+    assert observation.outcome == "HOLD"
+
+
+def test_tariff_filter_unavailable_is_never_a_qualified_exclusion() -> None:
+    pricing = pricing_payload(filters={"IsInStock": False, "ExcludeMarketplace": False})
+    details = details_payload()
+    del only_details_variation(details)["TariffActive"]
+    observation = run(make_request(), Supplier(pricing=pricing, details=details))
+    assert observation.applied_filters.exclude_tariff is None
+    assert observation.tariff_active is None
+    assert "TARIFF_FILTER_UNKNOWN" in observation.reasons
+    assert observation.outcome == "MATCHED"
+
+
+def test_incomplete_coverage_cannot_qualify_complete_search() -> None:
+    pricing = pricing_payload(products_count=25)
+    supplier = Supplier(pricing=pricing)
+    observation = run(make_request(), supplier)
+    assert observation.outcome == "HOLD"
+    assert observation.coverage == "LIMITED"
+    assert "COVERAGE_LIMITED" in observation.reasons
+    assert "PRICING_TRUNCATED" in observation.coverage_limitations
+    assert supplier.count("/productdetails") == 1
+
+
+def test_http_200_empty_result_is_no_match_not_zero_stock() -> None:
+    supplier = Supplier(pricing=pricing_payload(products=[], products_count=0))
+    observation = run(make_request(), supplier)
+    assert observation.outcome == "NO_MATCH"
+    assert "EMPTY_SEARCH" in observation.reasons
+    assert observation.available_quantity is None
+    assert supplier.count("/productdetails") == 0
+
+
+def test_explicit_zero_stock_is_preserved() -> None:
+    pricing = pricing_payload()
+    only_pricing_variation(pricing)["QuantityAvailableforPackageType"] = 0
+    details = details_payload()
+    only_details_variation(details)["QuantityAvailableforPackageType"] = 0
+    observation = run(make_request(), Supplier(pricing=pricing, details=details))
+    assert observation.outcome == "MATCHED"
+    assert observation.available_quantity == 0
+    assert "ZERO_QUANTITY_AVAILABLE" in observation.reasons
+
+
+def test_missing_moq_stock_and_price_remain_unknown() -> None:
+    pricing = pricing_payload()
+    variation = only_pricing_variation(pricing)
+    for key in ("MinimumOrderQuantity", "QuantityAvailableforPackageType", "StandardPricing"):
+        del variation[key]
+    details = details_payload()
+    details_variation = only_details_variation(details)
+    for key in ("MinimumOrderQuantity", "QuantityAvailableforPackageType", "StandardPricing"):
+        del details_variation[key]
+    observation = run(make_request(), Supplier(pricing=pricing, details=details))
+    assert observation.outcome == "MATCHED"
+    assert observation.minimum_order_quantity is None
+    assert observation.available_quantity is None
+    assert observation.standard_pricing == []
+    assert "UNKNOWN_MOQ" in observation.reasons
+    assert "UNKNOWN_QUANTITY" in observation.reasons
+    assert "UNKNOWN_PRICE" in observation.reasons
+
+
+def test_sub_cent_price_is_exact_decimal() -> None:
+    pricing = pricing_payload()
+    only_pricing_variation(pricing)["StandardPricing"] = [
+        price_tier(1, "0.0012", "0.0012"),
+        price_tier(1000, "0.0009"),
+    ]
+    details = details_payload()
+    only_details_variation(details)["StandardPricing"] = [
+        price_tier(1, "0.0012", "0.0012"),
+        price_tier(1000, "0.0009"),
+    ]
+    observation = run(make_request(), Supplier(pricing=pricing, details=details))
+    assert observation.outcome == "MATCHED"
+    assert [tier.unit_price for tier in observation.standard_pricing] == [
+        Decimal("0.0012"),
+        Decimal("0.0009"),
+    ]
+    assert observation.standard_pricing[0].total_price == Decimal("0.0012")
+
+
+@pytest.mark.parametrize(
+    "break_quantity",
+    [-1, True, "10", 0],
+)
+def test_invalid_nested_consumed_fields_are_rejected(break_quantity: object) -> None:
+    pricing = pricing_payload()
+    only_pricing_variation(pricing)["StandardPricing"] = [
+        {"BreakQuantity": break_quantity, "UnitPrice": Decimal("0.5")}
+    ]
+    observation = run(make_request(), Supplier(pricing=pricing))
+    assert observation.outcome == "INVALID_RESPONSE"
+    assert "INVALID_RESPONSE" in observation.reasons
+
+
+def test_429_outcome_preserves_retry_after_and_does_not_retry() -> None:
+    supplier = Supplier(pricing=httpx2.Response(429, headers={"Retry-After": "9"}))
+    observation = run(make_request(), supplier)
+    assert observation.outcome == "RATE_LIMITED"
+    assert observation.retry_after_seconds == 9
+    assert supplier.count("/pricing") == 1
+    assert supplier.count("/productdetails") == 0
+
+
+@pytest.mark.parametrize(
+    ("details", "outcome"),
+    [
+        (httpx2.Response(403), "FORBIDDEN"),
+        (httpx2.Response(404), "NOT_FOUND"),
+        (httpx2.ReadTimeout("read timed out"), "TIMEOUT"),
+        (httpx2.ConnectError("connection failed"), "UNAVAILABLE"),
+    ],
+)
+def test_distinct_details_failures_have_distinct_outcomes(details: object, outcome: str) -> None:
+    observation = run(make_request(), Supplier(details=details))
+    assert observation.outcome == outcome
+    assert_not_matched(observation)
+
+
+def test_missing_delivery_and_landed_cost_evidence_remains_unknown() -> None:
+    observation = run(make_request(), Supplier())
+    assert observation.outcome == "MATCHED"
+    assert observation.committed_delivery_date is None
+    assert observation.shipping_cost is None
+    assert observation.tax_cost is None
+    assert observation.landed_cost is None
+    assert observation.order_increment is None
+    for reason in (
+        "UNKNOWN_DELIVERY",
+        "UNKNOWN_SHIPPING",
+        "UNKNOWN_LANDED_COST",
+        "UNKNOWN_ORDER_INCREMENT",
+    ):
+        assert reason in observation.reasons
+
+
+def test_mock_transport_result_is_never_production_evidence() -> None:
+    observation = run(make_request(), Supplier())
+    assert observation.transport_mode == "MOCK"
+    assert observation.live_procurement_qualified is False
+    assert observation.physical_fit == "UNVERIFIED"
+
+
+def test_seven_a_offline_contract_is_unchanged() -> None:
+    assert get_args(ObservationSourceKind) == ("CATALOG_SNAPSHOT", "SYNTHETIC_DIRECT")
+    assert SourcingReportV1.model_fields["live_procurement_qualified"].default is False
+    assert SearchObservationV1.model_fields["source_kind"] is not None
+    assert not issubclass(DigikeyObservationV1, SearchObservationV1)
+
+
+def test_indeterminate_coverage_cannot_qualify_complete_search() -> None:
+    pricing = pricing_payload()
+    del pricing["ProductsCount"]
+    observation = run(make_request(), Supplier(pricing=pricing))
+    assert observation.outcome == "HOLD"
+    assert observation.coverage == "UNKNOWN"
+    assert "COVERAGE_UNKNOWN" in observation.reasons
+    assert "PRICING_COUNT_UNKNOWN" in observation.coverage_limitations
+
+
+def test_catalog_identity_unknown_holds_instead_of_matching() -> None:
+    details = details_payload()
+    only_details_product(details)["ProductUrl"] = None
+    observation = run(make_request(), Supplier(details=details))
+    assert observation.outcome == "HOLD"
+    assert "CATALOG_IDENTITY_UNKNOWN" in observation.reasons
+    assert observation.selected_current_sku is None
+
+
+@pytest.mark.parametrize(
+    ("removed", "reason"),
+    [
+        ("Manufacturer", "MANUFACTURER_MISSING"),
+        ("ManufacturerProductNumber", "MPN_MISSING"),
+    ],
+)
+def test_missing_pricing_identity_is_missing_evidence(removed: str, reason: str) -> None:
+    pricing = pricing_payload()
+    del only_pricing_product(pricing)[removed]
+    observation = run(make_request(), Supplier(pricing=pricing))
+    assert observation.outcome == "MISMATCH"
+    assert reason in observation.reasons
+
+
+def test_missing_package_evidence_is_held() -> None:
+    pricing = pricing_payload()
+    del only_pricing_variation(pricing)["PackageType"]
+    observation = run(make_request(), Supplier(pricing=pricing))
+    assert observation.outcome == "HOLD"
+    assert "PACKAGING_MISSING" in observation.reasons
+
+
+def test_duplicate_price_break_quantities_are_rejected() -> None:
+    details = details_payload()
+    only_details_variation(details)["StandardPricing"] = [
+        price_tier(10, "0.0100"),
+        price_tier(10, "0.0090"),
+    ]
+    observation = run(make_request(), Supplier(details=details))
+    assert observation.outcome == "INVALID_RESPONSE"
+    assert "INVALID_RESPONSE" in observation.reasons
+
+
+def test_non_https_product_url_cannot_establish_catalog_identity() -> None:
+    details = details_payload()
+    only_details_product(details)["ProductUrl"] = PRODUCT_URL.replace("https://", "http://")
+    observation = run(make_request(), Supplier(details=details))
+    assert observation.outcome == "HOLD"
+    assert "CATALOG_IDENTITY_MALFORMED" in observation.reasons
+
+
+# --------------------------------------------------------------------------- R1 controls
+
+
+def test_contradictory_product_count_is_invalid() -> None:
+    pricing = pricing_payload(
+        products=[pricing_product(), pricing_product(ManufacturerProductNumber=MPN + "-B")],
+        products_count=1,
+    )
+    supplier = Supplier(pricing=pricing)
+    observation = run(make_request(), supplier)
+    assert observation.outcome == "INVALID_RESPONSE"
+    assert supplier.count("/productdetails") == 0
+
+
+def test_pricing_page_larger_than_the_limit_is_invalid() -> None:
+    products = [pricing_product(ManufacturerProductNumber=f"{MPN}-{index}") for index in range(11)]
+    supplier = Supplier(pricing=pricing_payload(products=products, products_count=11))
+    observation = run(make_request(), supplier)
+    assert observation.outcome == "INVALID_RESPONSE"
+    assert supplier.count("/productdetails") == 0
+
+
+def test_empty_result_with_unknown_count_is_not_exhaustive_absence() -> None:
+    pricing = pricing_payload(products=[], products_count=0)
+    del pricing["ProductsCount"]
+    observation = run(make_request(), Supplier(pricing=pricing))
+    assert observation.outcome == "HOLD"
+    assert observation.coverage == "UNKNOWN"
+    assert observation.available_quantity is None
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://[::1",
+        "https://user@www.digikey.com/product-detail/en/x/1/111-ND/1234567",
+        "https://www.digikey.com:8443/product-detail/en/x/1/111-ND/1234567",
+        "https://www.digikey.com/product/1234567",
+        "https://www.digikey.com/product-detail/en/x/1/111-ND/١٢٣",
+        "https://www.digikey.com/product-detail/en/x/1/111-ND/0",
+    ],
+)
+def test_malformed_catalog_urls_are_typed(url: str) -> None:
+    details = details_payload()
+    only_details_product(details)["ProductUrl"] = url
+    observation = run(make_request(), Supplier(details=details))
+    assert observation.outcome == "HOLD"
+    assert "CATALOG_IDENTITY_MALFORMED" in observation.reasons
+    assert observation.catalog_identity == "MALFORMED"
+
+
+def test_padded_provider_sku_is_rejected_before_details() -> None:
+    pricing = pricing_payload()
+    only_pricing_variation(pricing)["DigiKeyProductNumber"] = f" {SKU}"
+    supplier = Supplier(pricing=pricing)
+    observation = run(make_request(), supplier)
+    assert observation.outcome == "HOLD"
+    assert "INVALID_SKU" in observation.reasons
+    assert supplier.count("/productdetails") == 0
+
+
+def test_pricing_lifecycle_evidence_is_separately_attributed() -> None:
+    pricing = pricing_payload()
+    only_pricing_product(pricing)["IsDiscontinued"] = False
+    only_pricing_product(pricing)["IsObsolete"] = False
+    details = details_payload()
+    only_details_product(details)["Discontinued"] = False
+    only_details_product(details)["EndOfLife"] = False
+    observation = run(make_request(), Supplier(pricing=pricing, details=details))
+    assert observation.outcome == "MATCHED"
+    assert observation.product_discontinued is False
+    assert observation.product_end_of_life is False
+    assert observation.pricing_is_discontinued is False
+    assert observation.pricing_is_obsolete is False
+
+
+def test_contradictory_lifecycle_evidence_is_held() -> None:
+    details = details_payload()
+    only_details_product(details)["ProductStatus"] = {"Id": 0, "Status": "Active"}
+    only_details_product(details)["EndOfLife"] = True
+    observation = run(make_request(), Supplier(details=details))
+    assert observation.outcome == "HOLD"
+    assert "LIFECYCLE_CONFLICT" in observation.reasons
+    assert observation.lifecycle_status == "Active"
+    assert observation.product_end_of_life is True
+
+
+def test_duplicate_pricing_endpoint_price_breaks_are_rejected() -> None:
+    pricing = pricing_payload()
+    only_pricing_variation(pricing)["StandardPricing"] = [
+        price_tier(10, "0.0100"),
+        price_tier(10, "0.0090"),
+    ]
+    supplier = Supplier(pricing=pricing)
+    observation = run(make_request(), supplier)
+    assert observation.outcome == "INVALID_RESPONSE"
+    assert supplier.count("/productdetails") == 0
+
+
+def matched_observation() -> DigikeyObservationV1:
+    observation = run(make_request(), Supplier())
+    assert observation.outcome == "MATCHED"
+    return observation
+
+
+def test_valid_matched_observation_serializes_and_revalidates() -> None:
+    observation = matched_observation()
+    assert DigikeyObservationV1.model_validate(observation.model_dump()) == observation
+    # JSON mode keeps exact Decimal evidence as strings rather than lossy
+    # binary floats; strict JSON ingress deliberately rejects numeric strings.
+    encoded = observation.model_dump_json()
+    assert '"unit_price":"0.0123"' in encoded
+
+
+_MATCHED_MUTATIONS: list[tuple[str, object]] = [
+    ("uncovered_qty", 0),
+    ("requested_packaging", "REEL"),
+    ("packaging_name", "Tape & Reel (TR)"),
+    ("observed_manufacturer", "Other Manufacturer"),
+    ("observed_mpn", "OTHER-MPN"),
+    ("details_requested_sku", OTHER_SKU),
+    ("required_current_sku", OTHER_SKU),
+    ("region", "DE"),
+    ("language", "de"),
+    ("currency", "EUR"),
+    ("coverage", "LIMITED"),
+    ("catalog_identity", "UNKNOWN"),
+    ("catalog_item_id", None),
+    ("endpoint_provenance", ["OAUTH2_TOKEN", "PRODUCT_PRICING"]),
+    ("reasons", ["SKU_DISAGREEMENT"]),
+]
+
+
+@pytest.mark.parametrize(("field_name", "value"), _MATCHED_MUTATIONS)
+def test_matched_invariants_reject_contradictions(field_name: str, value: object) -> None:
+    payload = matched_observation().model_dump()
+    payload[field_name] = value
+    with pytest.raises(ValidationError):
+        DigikeyObservationV1.model_validate(payload)
+
+
+def test_alias_on_an_unrelated_product_is_not_attributed() -> None:
+    pricing = pricing_payload()
+    exact = only_pricing_product(pricing)
+    exact["OtherNames"] = []
+    unrelated = pricing_product(
+        Manufacturer={"Id": 2, "Name": "Other Manufacturer"},
+        OtherNames=[HISTORICAL_SKU],
+    )
+    pricing["ProductPricings"] = [exact, unrelated]
+    pricing["ProductsCount"] = 2
+    observation = run(make_request(historical_sku=HISTORICAL_SKU), Supplier(pricing=pricing))
+    assert observation.outcome == "MATCHED"
+    assert observation.historical_alias_evidence == "NOT_OBSERVED"
+
+
+def test_ambiguous_identity_products_cannot_establish_alias_evidence() -> None:
+    pricing = pricing_payload()
+    first = pricing_product(OtherNames=[HISTORICAL_SKU])
+    second = pricing_product(OtherNames=[])
+    pricing["ProductPricings"] = [first, second]
+    pricing["ProductsCount"] = 2
+    observation = run(make_request(historical_sku=HISTORICAL_SKU), Supplier(pricing=pricing))
+    assert observation.outcome == "AMBIGUOUS"
+    assert observation.historical_alias_evidence == "UNKNOWN"
+
+
+def test_quota_exhaustion_persists_across_requirements_on_one_client() -> None:
+    response = httpx2.Response(
+        200,
+        text=encode(pricing_payload(products=[], products_count=0)),
+        headers={"X-RateLimit-Remaining": "0"},
+    )
+    supplier = Supplier(pricing=response)
+    with DigikeyClient(settings(), transport=httpx2.MockTransport(supplier)) as client:
+        first = resolve_gap(make_request(), client)
+        second = resolve_gap(make_request(), client)
+    assert first.outcome == "NO_MATCH"
+    assert second.outcome == "QUOTA_EXHAUSTED"
+    assert supplier.count("/pricing") == 1
+
+
+def test_explicit_required_sku_matching_the_variation_is_accepted() -> None:
+    observation = run(make_request(required_sku=SKU), Supplier())
+    assert observation.outcome == "MATCHED"
+    assert observation.selected_current_sku == SKU
+    assert observation.required_current_sku == SKU
+
+
+def test_pricing_failure_endpoint_provenance_is_retained() -> None:
+    observation = run(make_request(), Supplier(pricing=httpx2.Response(403)))
+    assert observation.outcome == "FORBIDDEN"
+    assert observation.endpoint_provenance == ["OAUTH2_TOKEN", "PRODUCT_PRICING"]
+
+
+def test_details_failure_endpoint_provenance_is_retained() -> None:
+    observation = run(make_request(), Supplier(details=httpx2.Response(403)))
+    assert observation.outcome == "FORBIDDEN"
+    assert observation.endpoint_provenance == [
+        "OAUTH2_TOKEN",
+        "PRODUCT_PRICING",
+        "PRODUCT_DETAILS",
+    ]
+
+
+def test_cached_token_reuse_does_not_invent_oauth_provenance() -> None:
+    supplier = Supplier()
+    with DigikeyClient(settings(), transport=httpx2.MockTransport(supplier)) as client:
+        client.fetch_pricing(MPN, client.new_budget())
+        observation = resolve_gap(make_request(), client)
+    assert observation.outcome == "MATCHED"
+    assert observation.endpoint_provenance == ["PRODUCT_PRICING", "PRODUCT_DETAILS"]
+
+
+def test_quota_evidence_is_preserved_in_the_observation() -> None:
+    supplier = Supplier(
+        pricing=httpx2.Response(
+            429,
+            headers={
+                "Retry-After": "9",
+                "X-RateLimit-Limit": "1000",
+                "X-RateLimit-Remaining": "0",
+            },
+        )
+    )
+    observation = run(make_request(), supplier)
+    assert observation.outcome == "RATE_LIMITED"
+    assert observation.retry_after_seconds == 9
+    evidence = observation.quota_evidence[-1]
+    assert (evidence.rate_limit, evidence.rate_remaining, evidence.retry_after) == (
+        1000,
+        0,
+        9,
+    )
+
+
+def test_unsafe_wire_logging_is_a_typed_outcome(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    supplier = Supplier()
+    with caplog.at_level(logging.DEBUG, logger="httpcore2.connection"):
+        observation = run(make_request(), supplier)
+    assert observation.outcome == "UNAVAILABLE"
+    assert "UNSAFE_WIRE_LOGGING" in observation.reasons
+    assert supplier.requests == []
+
+
+# --------------------------------------------------------------------------- properties
+
+_MUTATED_TEXT = st.text(min_size=1, max_size=24).filter(lambda value: value.strip() == value)
+
+
+@hypothesis_settings(max_examples=25, deadline=None)
+@given(st.text(min_size=1, max_size=24).filter(lambda value: value != MANUFACTURER))
+def test_mutated_manufacturer_never_matches(mutated: str) -> None:
+    pricing = pricing_payload()
+    only_pricing_product(pricing)["Manufacturer"] = {"Id": 1, "Name": mutated}
+    assert_not_matched(run(make_request(), Supplier(pricing=pricing)))
+
+
+@hypothesis_settings(max_examples=25, deadline=None)
+@given(st.text(min_size=1, max_size=24).filter(lambda value: value != MPN))
+def test_mutated_full_mpn_never_matches(mutated: str) -> None:
+    pricing = pricing_payload()
+    only_pricing_product(pricing)["ManufacturerProductNumber"] = mutated
+    assert_not_matched(run(make_request(), Supplier(pricing=pricing)))
+
+
+@hypothesis_settings(max_examples=25, deadline=None)
+@given(st.text(min_size=1, max_size=24).filter(lambda value: value not in (CUT_TAPE, "Cut Tape")))
+def test_mutated_package_name_never_matches(mutated: str) -> None:
+    pricing = pricing_payload()
+    only_pricing_variation(pricing)["PackageType"] = {"Id": 2, "Name": mutated}
+    assert_not_matched(run(make_request(), Supplier(pricing=pricing)))
+
+
+@hypothesis_settings(max_examples=25, deadline=None)
+@given(_MUTATED_TEXT.filter(lambda value: value != SKU))
+def test_mutated_explicit_required_sku_never_matches(mutated: str) -> None:
+    assert_not_matched(run(make_request(required_sku=mutated), Supplier()))

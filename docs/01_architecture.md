@@ -418,9 +418,109 @@ incomplete-specification and absent-document cases are deliberately modified
 controls, not historical facts. An empty filtered result establishes no zero
 stock.
 
-The bounded 7A contract remains offline. The live read-only DigiKey pilot is
-7B, and wiring uncovered inventory gaps into sourcing/feasibility is 7C;
-neither is implemented here.
+The bounded 7A contract remains offline. The direct 7C.1 DigiKey adapter
+below is a separate library boundary: the live read-only pilot is 7B, and
+wiring its observations into sourcing/feasibility remains a later 7C slice.
+
+## Direct DigiKey Product Information V4 adapter (7C.1)
+
+`circuit_ci.providers.digikey` is a bounded, first-party, library-only adapter
+from one uncovered `InventoryGapV1` to a normalized `DigikeyObservationV1`.
+It does not modify or feed `circuit_ci.core.sourcing`: the 7A evaluator keeps
+its `SearchObservationV1` contract, `SYNTHETIC_DIRECT`/`CATALOG_SNAPSHOT`
+source kinds and permanently false `live_procurement_qualified`. Integration
+with the full feasibility evaluator remains a later slice.
+
+Supported operations are exactly the two-legged OAuth token request
+(`POST https://api.digikey.com/v1/oauth2/token`) and two product reads on the
+fixed production origin: `GET /products/v4/search/{productNumber}/pricing` and
+`GET /products/v4/search/{productNumber}/productdetails`. Only the US site,
+English language and USD currency are supported; a missing or different
+returned locale holds the observation. The client uses TLS verification,
+ignores environment proxies (`trust_env=False`), never follows redirects,
+bounds connect/read/write/pool timeouts at 8/25/8/8 seconds and rejects decoded
+bodies over 2 MiB. It rejects malformed identifiers, redirects and any attempt
+to use another destination; an identifier is one URL-encoded path segment on
+the fixed origin.
+
+Live access requires an explicit `DigikeyClient(..., live=True)` opt-in;
+default construction performs no network access. Tests inject
+`httpx2.MockTransport`, and every observation records its transport mode so a
+mock result is never labeled authenticated production evidence.
+`DigikeySettings` reads only `CCI_DIGIKEY_*` variables and does not load
+`.env` files; its client ID, client secret and account ID are all secret values
+with hidden validation inputs, and invalid configuration is reported as a
+fixed, sanitized error. `load_keychain_settings()` consults the macOS Keychain
+only when explicitly opted in, never on import, and is tested exclusively
+against synthetic subprocess results. Credentials, tokens and raw payloads are
+kept out of representations, diagnostics and public error messages. Bearer
+tokens are validated as printable ASCII without whitespace before use, and
+requests fail closed with a typed `UNSAFE_WIRE_LOGGING` outcome while
+`httpx2` INFO or `httpcore2` DEBUG wire logging is enabled.
+
+One requirement permits two product GETs, one additional retry after a 401
+token refresh and two OAuth requests; the maximums are fixed and not
+caller-configurable. Quota is latched on the client: a fresh request budget
+cannot bypass observed exhaustion, a 401 carrying zero remaining quota does not
+trigger a refresh, and a 429 stops later requests without sleeping or retrying.
+Only the documented numeric quota fields (`X-RateLimit-*`, `X-BurstLimit-*`,
+`Retry-After`) are preserved, bounded to 2,147,483,647; malformed,
+out-of-range or conflicting values are unknown. HTTP 429 is reported with any
+valid numeric `Retry-After` preserved and is never slept on or retried.
+
+Pricing coverage follows a fixed decision table: an absent product count is
+unknown, a count larger than the returned page is limited, and a count smaller
+than the page (or a page larger than the fixed limit of 10) is an invalid
+response that stops before ProductDetails. No pagination is performed. An
+empty result with unknown coverage is not exhaustive absence, and an empty
+result never establishes zero stock.
+
+Catalog identity is extracted only from validated HTTPS DigiKey product URLs
+with no user information, no nonstandard port, a documented product-detail path
+and a positive ASCII-decimal catalog ID. Missing, malformed and contradictory
+identity stay distinct. Returned distributor SKUs are validated before use.
+Lifecycle evidence from both endpoints is preserved separately, and an
+`Active` status combined with an explicit discontinued or end-of-life
+indication is a typed conflict held for review. Price-break quantities must be
+unique on both endpoints, while the two endpoints' prices are not required to
+agree.
+
+Operational diagnostics record every attempted request exactly once: an initial
+401 remains visible after a successful retry, `SUCCESS` is emitted only after
+the consumed body validates, and endpoint provenance reflects actual requests
+rather than a cached token's earlier OAuth exchange.
+
+The adapter preserves requested and applied filters separately. DigiKey can
+omit false-valued applied filters, so an omitted value is recorded as unknown
+(`None`), and an unavailable tariff filter is never presented as a qualified
+tariff exclusion. A historical SKU that appears in
+`OtherNames` is explanatory evidence only; the current orderable SKU must come
+from the variation's own DigiKey product number, and an explicitly required
+current SKU is never overridden by an alias.
+
+ProductPricing selects a variation only by exact manufacturer name, exact full
+MPN, explicitly identified cut-tape packaging (`Cut Tape` or `Cut Tape (CT)`)
+and a nonempty current SKU. ProductDetails independently confirms the same
+manufacturer, MPN, current SKU, cut-tape package, locale and numeric catalog
+item identifier from validated HTTPS DigiKey product URLs. Zero eligible
+variations distinguish empty search, mismatch and missing evidence; multiple
+eligible variations are ambiguous, and any pricing/details disagreement is a
+conflict rather than a fallback.
+
+The observation preserves package-specific quantity, MOQ, maximum distribution
+quantity, standard price tiers as exact `Decimal` values, lifecycle text,
+manufacturer lead-time metadata and candidate product/datasheet URLs. Missing
+quantity, MOQ or price stays unknown rather than defaulting. It never infers an
+order increment, a committed delivery date, shipping, tax or landed cost from
+MOQ, packaging or generic lead time; those fields are explicitly unobserved. A
+datasheet URL is a candidate link, not verified document content or electrical
+compatibility. Every observation states `live_procurement_qualified = false`
+and `physical_fit = UNVERIFIED`.
+
+Adapter tests are synthetic implementation qualification over
+`httpx2.MockTransport`. The 7B production pilot was executed separately by the
+technical director; this implementation is not live-qualified and makes no
+production request.
 
 ## Scoped rule evidence and status semantics
 

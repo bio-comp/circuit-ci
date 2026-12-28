@@ -1,0 +1,713 @@
+"""Inventory-gap orchestration for the DigiKey Product Information V4 adapter.
+
+``resolve_gap`` accepts one uncovered requirement, discovers a cut-tape
+variation by exact manufacturer/MPN identity, independently confirms that exact
+current SKU through ProductDetails and returns normalized supplier evidence.
+It never allocates inventory, selects by similarity or historical alias, prices
+a landed order, or claims physical fit or live procurement qualification.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Literal, TypedDict
+from urllib.parse import urlsplit
+
+from ...core.sourcing import Packaging
+from .client import (
+    DigikeyClient,
+    DigikeyClientError,
+    DigikeyForbidden,
+    DigikeyInvalidIdentifier,
+    DigikeyInvalidResponse,
+    DigikeyLiveAccessNotEnabled,
+    DigikeyNotFound,
+    DigikeyQuotaExhausted,
+    DigikeyRateLimited,
+    DigikeyRedirectRejected,
+    DigikeyRequestBudgetExceeded,
+    DigikeyResponseTooLarge,
+    DigikeyTimeout,
+    DigikeyUnauthorized,
+    DigikeyUnavailable,
+    DigikeyUnexpectedStatus,
+    DigikeyUnsafeWireLogging,
+    RequestBudget,
+    validate_product_number,
+)
+from .models import (
+    DigikeyCoverageLimitation,
+    DigikeyFilterSetV1,
+    DigikeyGapRequestV1,
+    DigikeyObservationV1,
+    DigikeyOutcome,
+    DigikeyPriceBreakV1,
+    DigikeyPriceTierV1,
+    DigikeyPricingResponseV1,
+    DigikeyPricingVariationV1,
+    DigikeyProductPricingV1,
+    DigikeyQuotaEvidenceV1,
+    DigikeyReasonCode,
+    DigikeySearchLocaleV1,
+    DigikeySettingsUsedV1,
+)
+
+_SUPPORTED_LOCALE = ("US", "en", "USD")
+_CUT_TAPE_NAMES = frozenset({"Cut Tape", "Cut Tape (CT)"})
+_REQUESTED_FILTERS = DigikeyFilterSetV1(
+    is_in_stock=False, exclude_marketplace=False, exclude_tariff=False
+)
+_PRICE_LIMIT = 10
+_MAX_CATALOG_IDENTIFIER_LENGTH = 18
+_HOLD_REASONS = frozenset({"APPLIED_FILTER_CONFLICT", "COVERAGE_LIMITED", "COVERAGE_UNKNOWN"})
+
+
+class _RequiredObservationFields(TypedDict):
+    requirement_id: str
+    uncovered_qty: int
+    manufacturer: str
+    mpn: str
+    requested_packaging: Packaging
+    requested_filters: DigikeyFilterSetV1
+    transport_mode: Literal["MOCK", "LIVE", "OFFLINE"]
+    observed_at: datetime
+
+
+class _ObservationFields(_RequiredObservationFields, total=False):
+    required_current_sku: str | None
+    historical_sku_hint: str | None
+    historical_alias_evidence: Literal["OBSERVED", "NOT_OBSERVED", "UNKNOWN"]
+    selected_current_sku: str | None
+    details_requested_sku: str | None
+    packaging_name: str | None
+    packaging: Literal["CUT_TAPE"] | None
+    supplier_name: str | None
+    observed_manufacturer: str | None
+    observed_mpn: str | None
+    marketplace: bool | None
+    tariff_active: bool | None
+    region: str | None
+    language: str | None
+    currency: str | None
+    available_quantity: int | None
+    standard_package_quantity: int | None
+    minimum_order_quantity: int | None
+    max_distribution_quantity: int | None
+    standard_pricing: list[DigikeyPriceTierV1]
+    lifecycle_status: str | None
+    product_discontinued: bool | None
+    product_end_of_life: bool | None
+    pricing_is_discontinued: bool | None
+    pricing_is_obsolete: bool | None
+    manufacturer_lead_weeks: str | None
+    product_url: str | None
+    datasheet_url: str | None
+    catalog_identity: Literal["CONFIRMED", "UNKNOWN", "MALFORMED", "MISMATCH"]
+    catalog_item_id: int | None
+    applied_filters: DigikeyFilterSetV1
+    quota_evidence: list[DigikeyQuotaEvidenceV1]
+
+
+@dataclass
+class _ObservationBuilder:
+    """Accumulate sanitized evidence for one gap before strict construction."""
+
+    fields: _ObservationFields
+    budget: RequestBudget | None = None
+    reasons: list[DigikeyReasonCode] = field(default_factory=list)
+    limitations: list[DigikeyCoverageLimitation] = field(default_factory=list)
+    coverage: Literal["COMPLETE", "LIMITED", "UNKNOWN"] = "UNKNOWN"
+
+    def observe(
+        self,
+        outcome: DigikeyOutcome,
+        reasons: tuple[DigikeyReasonCode, ...] | list[DigikeyReasonCode] = (),
+        *,
+        http_status: int | None = None,
+        retry_after_seconds: int | None = None,
+    ) -> DigikeyObservationV1:
+        payload: dict[str, object] = {
+            **self.fields,
+            "outcome": outcome,
+            "reasons": _dedupe([*self.reasons, *reasons]),
+            "coverage": self.coverage,
+            "coverage_limitations": self.limitations,
+            "endpoint_provenance": (
+                [] if self.budget is None else list(self.budget.attempted_endpoints)
+            ),
+            "quota_evidence": ([] if self.budget is None else list(self.budget.quota_observations)),
+            "http_status": http_status,
+            "retry_after_seconds": retry_after_seconds,
+        }
+        return DigikeyObservationV1.model_validate(payload)
+
+
+def _dedupe(values: list[DigikeyReasonCode]) -> list[DigikeyReasonCode]:
+    unique: list[DigikeyReasonCode] = []
+    for value in values:
+        if value not in unique:
+            unique.append(value)
+    return unique
+
+
+def _evidence_text(value: str | None) -> str | None:
+    if value is None or not value.strip():
+        return None
+    return value
+
+
+def _locale_values(
+    locale: DigikeySearchLocaleV1 | None,
+) -> tuple[str | None, str | None, str | None]:
+    if locale is None:
+        return (None, None, None)
+    return (
+        _evidence_text(locale.Site),
+        _evidence_text(locale.Language),
+        _evidence_text(locale.Currency),
+    )
+
+
+def _locale_supported(locale: DigikeySearchLocaleV1 | None) -> bool | None:
+    values = _locale_values(locale)
+    if any(value is None for value in values):
+        return None
+    return values == _SUPPORTED_LOCALE
+
+
+def _applied_filters(settings_used: DigikeySettingsUsedV1 | None) -> DigikeyFilterSetV1:
+    if settings_used is None or settings_used.Filters is None:
+        return DigikeyFilterSetV1()
+    filters = settings_used.Filters
+    return DigikeyFilterSetV1(
+        is_in_stock=filters.IsInStock,
+        exclude_marketplace=filters.ExcludeMarketplace,
+        exclude_tariff=filters.ExcludeTariff,
+    )
+
+
+def _filter_reasons(applied: DigikeyFilterSetV1) -> list[DigikeyReasonCode]:
+    reasons: list[DigikeyReasonCode] = []
+    if applied.is_in_stock is None or applied.exclude_marketplace is None:
+        reasons.append("APPLIED_FILTER_UNKNOWN")
+    if applied.exclude_tariff is None:
+        reasons.append("TARIFF_FILTER_UNKNOWN")
+    requested = _REQUESTED_FILTERS
+    if (
+        (applied.is_in_stock is not None and applied.is_in_stock != requested.is_in_stock)
+        or (
+            applied.exclude_marketplace is not None
+            and applied.exclude_marketplace != requested.exclude_marketplace
+        )
+        or (
+            applied.exclude_tariff is not None
+            and applied.exclude_tariff != requested.exclude_tariff
+        )
+    ):
+        reasons.append("APPLIED_FILTER_CONFLICT")
+    return reasons
+
+
+@dataclass(frozen=True)
+class _Coverage:
+    coverage: Literal["COMPLETE", "LIMITED", "UNKNOWN"]
+    limitations: tuple[DigikeyCoverageLimitation, ...]
+    contradictory: bool = False
+
+
+def _pricing_coverage(pricing: DigikeyPricingResponseV1) -> _Coverage:
+    """Apply the fixed count-versus-page decision table; no pagination exists."""
+    returned = len(pricing.ProductPricings)
+    total = pricing.ProductsCount
+    limitations: list[DigikeyCoverageLimitation] = ["NO_PAGINATION"]
+    if returned > _PRICE_LIMIT:
+        return _Coverage("UNKNOWN", tuple(limitations), contradictory=True)
+    if total is None:
+        limitations.append("PRICING_COUNT_UNKNOWN")
+        return _Coverage("UNKNOWN", tuple(limitations))
+    if total > returned:
+        limitations.append("PRICING_TRUNCATED")
+        return _Coverage("LIMITED", tuple(limitations))
+    if total < returned:
+        return _Coverage("UNKNOWN", tuple(limitations), contradictory=True)
+    return _Coverage("COMPLETE", tuple(limitations))
+
+
+@dataclass(frozen=True)
+class _CatalogIdentity:
+    kind: Literal["VALID", "MISSING", "MALFORMED"]
+    item_id: int | None = None
+
+
+def _catalog_identity(url: str | None) -> _CatalogIdentity:
+    """Validate a documented DigiKey product URL before extracting its catalog ID."""
+    if url is None:
+        return _CatalogIdentity("MISSING")
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return _CatalogIdentity("MALFORMED")
+    if (
+        parsed.scheme != "https"
+        or host not in ("www.digikey.com", "digikey.com")
+        or parsed.username is not None
+        or parsed.password is not None
+        or port not in (None, 443)
+    ):
+        return _CatalogIdentity("MALFORMED")
+    segments = [segment for segment in parsed.path.split("/") if segment]
+    if len(segments) < 4 or segments[0] != "product-detail":
+        return _CatalogIdentity("MALFORMED")
+    catalog = segments[-1]
+    if (
+        len(catalog) > _MAX_CATALOG_IDENTIFIER_LENGTH
+        or not catalog.isascii()
+        or not catalog.isdigit()
+    ):
+        return _CatalogIdentity("MALFORMED")
+    item_id = int(catalog)
+    if item_id <= 0:
+        return _CatalogIdentity("MALFORMED")
+    return _CatalogIdentity("VALID", item_id)
+
+
+def _https_url(value: str | None) -> str | None:
+    if value is None:
+        return None
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return None
+    if parsed.scheme not in ("https", "http") or not parsed.netloc:
+        return None
+    return value
+
+
+def _digikey_product_url(value: str | None) -> str | None:
+    if value is None:
+        return None
+    try:
+        parsed = urlsplit(value)
+        host = parsed.hostname
+    except ValueError:
+        return None
+    if parsed.scheme != "https" or host not in ("www.digikey.com", "digikey.com"):
+        return None
+    return value
+
+
+def _unique_break_quantities(tiers: list[DigikeyPriceBreakV1] | None) -> bool:
+    if tiers is None:
+        return True
+    quantities = [tier.BreakQuantity for tier in tiers]
+    return len(set(quantities)) == len(quantities)
+
+
+def _price_tiers(
+    tiers: list[DigikeyPriceBreakV1] | None,
+) -> list[DigikeyPriceTierV1] | None:
+    if tiers is None:
+        return []
+    if not _unique_break_quantities(tiers):
+        return None
+    normalized = [
+        DigikeyPriceTierV1(
+            break_quantity=tier.BreakQuantity,
+            unit_price=tier.UnitPrice,
+            total_price=tier.TotalPrice,
+        )
+        for tier in tiers
+    ]
+    return sorted(normalized, key=lambda tier: tier.break_quantity)
+
+
+def _exact_identity(product: DigikeyProductPricingV1, request: DigikeyGapRequestV1) -> bool:
+    requirement = request.gap.requirement
+    manufacturer = product.Manufacturer.Name if product.Manufacturer is not None else None
+    return (
+        manufacturer == requirement.part.manufacturer
+        and product.ManufacturerProductNumber == requirement.part.mpn
+    )
+
+
+def _alias_evidence(
+    pricing: DigikeyPricingResponseV1,
+    request: DigikeyGapRequestV1,
+    selected_product: DigikeyProductPricingV1 | None,
+) -> Literal["OBSERVED", "NOT_OBSERVED", "UNKNOWN"]:
+    """Bind historical-alias evidence to the exact requested product only."""
+    hint = request.historical_sku_hint
+    if hint is None:
+        return "UNKNOWN"
+    if selected_product is not None:
+        products = [selected_product]
+    else:
+        identity = [
+            product for product in pricing.ProductPricings if _exact_identity(product, request)
+        ]
+        if len(identity) != 1:
+            return "UNKNOWN"
+        products = identity
+    names = products[0].OtherNames
+    if names is None:
+        return "UNKNOWN"
+    return "OBSERVED" if hint in names else "NOT_OBSERVED"
+
+
+@dataclass(frozen=True)
+class _Selection:
+    outcome: Literal["ELIGIBLE", "NO_MATCH", "MISMATCH", "AMBIGUOUS", "HOLD"]
+    reasons: tuple[DigikeyReasonCode, ...] = ()
+    product: DigikeyProductPricingV1 | None = None
+    variation: DigikeyPricingVariationV1 | None = None
+
+
+def _select_variation(
+    pricing: DigikeyPricingResponseV1, request: DigikeyGapRequestV1
+) -> _Selection:
+    requirement = request.gap.requirement
+    manufacturer = requirement.part.manufacturer
+    mpn = requirement.part.mpn
+    required_sku = request.required_current_sku
+    if not pricing.ProductPricings:
+        return _Selection("NO_MATCH", ("EMPTY_SEARCH",))
+
+    identity_reasons: list[DigikeyReasonCode] = []
+    identity_products: list[DigikeyProductPricingV1] = []
+    for product in pricing.ProductPricings:
+        name = product.Manufacturer.Name if product.Manufacturer is not None else None
+        identified = True
+        if name is None:
+            identity_reasons.append("MANUFACTURER_MISSING")
+            identified = False
+        elif name != manufacturer:
+            identity_reasons.append("MANUFACTURER_MISMATCH")
+            identified = False
+        if product.ManufacturerProductNumber is None:
+            identity_reasons.append("MPN_MISSING")
+            identified = False
+        elif product.ManufacturerProductNumber != mpn:
+            identity_reasons.append("MPN_MISMATCH")
+            identified = False
+        if identified:
+            identity_products.append(product)
+    if not identity_products:
+        reasons = tuple(identity_reasons) or ("NO_ELIGIBLE_VARIATION",)
+        return _Selection("MISMATCH", reasons)
+
+    eligible: list[tuple[DigikeyProductPricingV1, DigikeyPricingVariationV1]] = []
+    variation_reasons: list[DigikeyReasonCode] = []
+    for product in identity_products:
+        for variation in product.ProductVariations or []:
+            package = variation.PackageType.Name if variation.PackageType is not None else None
+            if package is None:
+                variation_reasons.append("PACKAGING_MISSING")
+                continue
+            if package not in _CUT_TAPE_NAMES:
+                variation_reasons.append("PACKAGING_MISMATCH")
+                continue
+            try:
+                sku = validate_product_number(variation.DigiKeyProductNumber or "")
+            except DigikeyInvalidIdentifier:
+                variation_reasons.append(
+                    "CURRENT_SKU_MISSING"
+                    if variation.DigiKeyProductNumber is None
+                    else "INVALID_SKU"
+                )
+                continue
+            if required_sku is not None and sku != required_sku:
+                variation_reasons.append("REQUIRED_SKU_MISMATCH")
+                continue
+            eligible.append((product, variation))
+    if len(eligible) > 1:
+        return _Selection("AMBIGUOUS", ("MULTIPLE_ELIGIBLE_VARIATIONS",))
+    if len(eligible) == 1:
+        product, variation = eligible[0]
+        return _Selection("ELIGIBLE", (), product, variation)
+    mismatch = any(
+        reason in variation_reasons for reason in ("PACKAGING_MISMATCH", "REQUIRED_SKU_MISMATCH")
+    )
+    outcome: Literal["MISMATCH", "HOLD"] = "MISMATCH" if mismatch else "HOLD"
+    return _Selection(outcome, tuple(_dedupe(variation_reasons)) or ("NO_ELIGIBLE_VARIATION",))
+
+
+def _lifecycle_conflict(
+    status: str | None,
+    *flags: bool | None,
+) -> bool:
+    if status is None or status.strip().lower() != "active":
+        return False
+    return any(flag is True for flag in flags)
+
+
+def _failure(
+    error: DigikeyClientError,
+) -> tuple[DigikeyOutcome, DigikeyReasonCode, int | None, int | None]:
+    if isinstance(error, DigikeyUnauthorized):
+        return "UNAUTHORIZED", "UNAUTHORIZED", 401, None
+    if isinstance(error, DigikeyForbidden):
+        return "FORBIDDEN", "FORBIDDEN", 403, None
+    if isinstance(error, DigikeyNotFound):
+        return "NOT_FOUND", "NOT_FOUND", 404, None
+    if isinstance(error, DigikeyRateLimited):
+        return "RATE_LIMITED", "RATE_LIMITED", 429, error.retry_after_seconds
+    if isinstance(error, DigikeyTimeout):
+        return "TIMEOUT", "TIMEOUT", None, None
+    if isinstance(error, DigikeyRedirectRejected):
+        return "REDIRECT_REJECTED", "REDIRECT_REJECTED", None, None
+    if isinstance(error, DigikeyResponseTooLarge):
+        return "RESPONSE_TOO_LARGE", "RESPONSE_TOO_LARGE", None, None
+    if isinstance(error, DigikeyQuotaExhausted):
+        return "QUOTA_EXHAUSTED", "QUOTA_EXHAUSTED", None, None
+    if isinstance(error, DigikeyRequestBudgetExceeded):
+        return "HOLD", "REQUEST_BUDGET_EXHAUSTED", None, None
+    if isinstance(error, DigikeyInvalidIdentifier):
+        return "HOLD", "INVALID_IDENTIFIER", None, None
+    if isinstance(error, DigikeyLiveAccessNotEnabled):
+        return "UNAVAILABLE", "LIVE_ACCESS_NOT_ENABLED", None, None
+    if isinstance(error, DigikeyUnsafeWireLogging):
+        return "UNAVAILABLE", "UNSAFE_WIRE_LOGGING", None, None
+    if isinstance(error, DigikeyInvalidResponse):
+        return "INVALID_RESPONSE", "INVALID_RESPONSE", None, None
+    if isinstance(error, DigikeyUnexpectedStatus):
+        return "UNEXPECTED_STATUS", "UNEXPECTED_HTTP_STATUS", error.status_code, None
+    if isinstance(error, DigikeyUnavailable):
+        return "UNAVAILABLE", "TRANSPORT_UNAVAILABLE", None, None
+    return "UNAVAILABLE", "TRANSPORT_UNAVAILABLE", None, None
+
+
+def resolve_gap(request: DigikeyGapRequestV1, client: DigikeyClient) -> DigikeyObservationV1:
+    """Resolve one uncovered requirement to exact supplier observations.
+
+    A zero gap does no supplier work. Only exact manufacturer, full MPN,
+    explicitly identified cut-tape packaging and a nonempty current SKU can be
+    selected; historical aliases never become orderable SKUs. ProductDetails
+    must independently confirm the same exact variation and catalog item.
+    """
+    validated = DigikeyGapRequestV1.model_validate(request)
+    requirement = validated.gap.requirement
+    builder = _ObservationBuilder(
+        fields={
+            "requirement_id": requirement.requirement_id,
+            "uncovered_qty": validated.gap.uncovered_qty,
+            "manufacturer": requirement.part.manufacturer,
+            "mpn": requirement.part.mpn,
+            "requested_packaging": validated.requested_packaging,
+            "required_current_sku": validated.required_current_sku,
+            "historical_sku_hint": validated.historical_sku_hint,
+            "requested_filters": _REQUESTED_FILTERS,
+            "transport_mode": client.execution_mode,
+            "observed_at": datetime.now(UTC),
+        }
+    )
+    if validated.gap.uncovered_qty == 0:
+        return builder.observe("NOT_NEEDED")
+    if validated.requested_packaging != "CUT_TAPE":
+        return builder.observe("HOLD", ("PACKAGING_UNSUPPORTED",))
+
+    budget = client.new_budget()
+    builder.budget = budget
+    try:
+        pricing_call = client.fetch_pricing(requirement.part.mpn, budget)
+    except DigikeyClientError as error:
+        outcome, reason, status, retry_after = _failure(error)
+        return builder.observe(
+            outcome, (reason,), http_status=status, retry_after_seconds=retry_after
+        )
+
+    pricing = pricing_call.payload
+    settings_used = pricing.SettingsUsed
+    applied = _applied_filters(settings_used)
+    locale = settings_used.SearchLocale if settings_used is not None else None
+    region, language, currency = _locale_values(locale)
+    builder.fields["applied_filters"] = applied
+    builder.fields["region"] = region
+    builder.fields["language"] = language
+    builder.fields["currency"] = currency
+    coverage = _pricing_coverage(pricing)
+    builder.coverage = coverage.coverage
+    builder.limitations.extend(coverage.limitations)
+    if coverage.contradictory:
+        return builder.observe("INVALID_RESPONSE", ("INVALID_RESPONSE",))
+    builder.reasons = _filter_reasons(applied)
+    if coverage.coverage == "LIMITED":
+        builder.reasons.append("COVERAGE_LIMITED")
+    elif coverage.coverage == "UNKNOWN":
+        builder.reasons.append("COVERAGE_UNKNOWN")
+
+    supported_locale = _locale_supported(locale)
+    if supported_locale is None:
+        builder.limitations.append("PRICING_LOCALE_UNUSABLE")
+        builder.coverage = "UNKNOWN"
+        return builder.observe("HOLD", ("LOCALE_UNKNOWN",))
+    if not supported_locale:
+        builder.limitations.append("PRICING_LOCALE_UNUSABLE")
+        builder.coverage = "UNKNOWN"
+        return builder.observe("HOLD", ("LOCALE_MISMATCH",))
+
+    if not pricing.ProductPricings and builder.coverage != "COMPLETE":
+        return builder.observe("HOLD", ("EMPTY_SEARCH",))
+
+    selection = _select_variation(pricing, validated)
+    builder.fields["historical_alias_evidence"] = _alias_evidence(
+        pricing, validated, selection.product
+    )
+    if selection.outcome != "ELIGIBLE":
+        return builder.observe(selection.outcome, selection.reasons)
+
+    selected_product = selection.product
+    selected_variation = selection.variation
+    if selected_product is None or selected_variation is None:
+        return builder.observe("HOLD", ("NO_ELIGIBLE_VARIATION",))
+    sku = _evidence_text(selected_variation.DigiKeyProductNumber)
+    if sku is None:
+        return builder.observe("HOLD", ("CURRENT_SKU_MISSING",))
+    if not _unique_break_quantities(selected_variation.StandardPricing):
+        return builder.observe("INVALID_RESPONSE", ("INVALID_RESPONSE",))
+    builder.fields["details_requested_sku"] = sku
+    try:
+        details_call = client.fetch_product_details(sku, budget)
+    except DigikeyClientError as error:
+        outcome, reason, status, retry_after = _failure(error)
+        if outcome == "NOT_FOUND":
+            reason = "DETAILS_NOT_FOUND"
+        return builder.observe(
+            outcome, (reason,), http_status=status, retry_after_seconds=retry_after
+        )
+
+    details = details_call.payload
+    product = details.Product
+    details_locale = details.SearchLocaleUsed
+    details_region, details_language, details_currency = _locale_values(details_locale)
+    if details_region is not None or details_language is not None or details_currency is not None:
+        builder.fields["region"] = details_region
+        builder.fields["language"] = details_language
+        builder.fields["currency"] = details_currency
+
+    details_supported = _locale_supported(details_locale)
+    if details_supported is None:
+        builder.limitations.append("DETAILS_LOCALE_UNUSABLE")
+        return builder.observe("HOLD", ("DETAILS_LOCALE_UNKNOWN",))
+    if not details_supported:
+        builder.limitations.append("DETAILS_LOCALE_UNUSABLE")
+        return builder.observe("HOLD", ("DETAILS_LOCALE_MISMATCH",))
+
+    conflicts: list[DigikeyReasonCode] = []
+    manufacturer_name = product.Manufacturer.Name if product.Manufacturer is not None else None
+    if manufacturer_name != requirement.part.manufacturer:
+        conflicts.append("DETAILS_MANUFACTURER_MISMATCH")
+    if product.ManufacturerProductNumber != requirement.part.mpn:
+        conflicts.append("DETAILS_MPN_MISMATCH")
+    matching = [
+        variation
+        for variation in product.ProductVariations or []
+        if variation.DigiKeyProductNumber == sku
+    ]
+    if not matching:
+        conflicts.append("SKU_DISAGREEMENT")
+    elif len(matching) > 1:
+        conflicts.append("DETAILS_SKU_AMBIGUOUS")
+    variation = matching[0] if len(matching) == 1 else None
+    package_name = (
+        variation.PackageType.Name
+        if variation is not None and variation.PackageType is not None
+        else None
+    )
+    if variation is not None and package_name not in _CUT_TAPE_NAMES:
+        conflicts.append("DETAILS_PACKAGE_DISAGREEMENT")
+
+    pricing_catalog = _catalog_identity(selected_product.ProductUrl)
+    details_catalog = _catalog_identity(product.ProductUrl)
+    if (
+        pricing_catalog.kind == "VALID"
+        and details_catalog.kind == "VALID"
+        and pricing_catalog.item_id != details_catalog.item_id
+    ):
+        catalog_identity: Literal["CONFIRMED", "UNKNOWN", "MALFORMED", "MISMATCH"] = "MISMATCH"
+    elif "MALFORMED" in (pricing_catalog.kind, details_catalog.kind):
+        catalog_identity = "MALFORMED"
+    elif "MISSING" in (pricing_catalog.kind, details_catalog.kind):
+        catalog_identity = "UNKNOWN"
+    else:
+        catalog_identity = "CONFIRMED"
+    builder.fields["catalog_identity"] = catalog_identity
+    builder.fields["catalog_item_id"] = (
+        pricing_catalog.item_id if catalog_identity == "CONFIRMED" else None
+    )
+    if catalog_identity == "MISMATCH":
+        conflicts.append("CATALOG_IDENTITY_MISMATCH")
+    if conflicts:
+        return builder.observe("CONFLICT", conflicts)
+    if catalog_identity == "MALFORMED":
+        return builder.observe("HOLD", ("CATALOG_IDENTITY_MALFORMED",))
+    if catalog_identity == "UNKNOWN" or variation is None:
+        return builder.observe("HOLD", ("CATALOG_IDENTITY_UNKNOWN",))
+
+    lifecycle_status = _evidence_text(
+        product.ProductStatus.Status if product.ProductStatus is not None else None
+    )
+    builder.fields["lifecycle_status"] = lifecycle_status
+    builder.fields["product_discontinued"] = product.Discontinued
+    builder.fields["product_end_of_life"] = product.EndOfLife
+    builder.fields["pricing_is_discontinued"] = selected_product.IsDiscontinued
+    builder.fields["pricing_is_obsolete"] = selected_product.IsObsolete
+    if _lifecycle_conflict(
+        lifecycle_status,
+        product.Discontinued,
+        product.EndOfLife,
+        selected_product.IsDiscontinued,
+        selected_product.IsObsolete,
+    ):
+        return builder.observe("HOLD", ("LIFECYCLE_CONFLICT",))
+
+    tiers = _price_tiers(variation.StandardPricing)
+    if tiers is None:
+        return builder.observe("INVALID_RESPONSE", ("INVALID_RESPONSE",))
+    product_url = _digikey_product_url(product.ProductUrl)
+    datasheet_url = _https_url(product.DatasheetUrl)
+    if product.DatasheetUrl is not None and datasheet_url is None:
+        builder.limitations.append("DATASHEET_URL_UNUSABLE")
+    builder.fields["selected_current_sku"] = sku
+    builder.fields["packaging_name"] = package_name
+    builder.fields["packaging"] = "CUT_TAPE"
+    builder.fields["supplier_name"] = (
+        _evidence_text(variation.Supplier.Name) if variation.Supplier is not None else None
+    )
+    builder.fields["observed_manufacturer"] = _evidence_text(manufacturer_name)
+    builder.fields["observed_mpn"] = _evidence_text(product.ManufacturerProductNumber)
+    builder.fields["marketplace"] = variation.MarketPlace
+    builder.fields["tariff_active"] = variation.TariffActive
+    builder.fields["available_quantity"] = variation.QuantityAvailableforPackageType
+    builder.fields["standard_package_quantity"] = variation.StandardPackage
+    builder.fields["minimum_order_quantity"] = variation.MinimumOrderQuantity
+    builder.fields["max_distribution_quantity"] = variation.MaxQuantityForDistribution
+    builder.fields["standard_pricing"] = tiers
+    builder.fields["manufacturer_lead_weeks"] = _evidence_text(product.ManufacturerLeadWeeks)
+    builder.fields["product_url"] = product_url
+    builder.fields["datasheet_url"] = datasheet_url
+    reasons = list(builder.reasons)
+    if variation.QuantityAvailableforPackageType is None:
+        reasons.append("UNKNOWN_QUANTITY")
+    elif variation.QuantityAvailableforPackageType == 0:
+        reasons.append("ZERO_QUANTITY_AVAILABLE")
+    if variation.MinimumOrderQuantity is None:
+        reasons.append("UNKNOWN_MOQ")
+    if not tiers:
+        reasons.append("UNKNOWN_PRICE")
+    if variation.TariffActive is None:
+        reasons.append("TARIFF_FILTER_UNKNOWN")
+    reasons.extend(
+        (
+            "UNKNOWN_DELIVERY",
+            "UNKNOWN_SHIPPING",
+            "UNKNOWN_LANDED_COST",
+            "UNKNOWN_ORDER_INCREMENT",
+        )
+    )
+    builder.reasons = _dedupe(reasons)
+    if _HOLD_REASONS.intersection(builder.reasons):
+        return builder.observe("HOLD")
+    return builder.observe("MATCHED")

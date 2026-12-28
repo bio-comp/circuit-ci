@@ -32,14 +32,49 @@ Both packs explicitly reject any non-None legacy `ProposedChange`. The bounded v
   allocation. Positive results are conditional fixture qualification only
   (invented synthetic data or frozen historical declarations);
   `live_procurement_qualified` is always false.
+- A bounded, library-only DigiKey Product Information V4 adapter for uncovered
+  inventory requirements: two-legged OAuth, exact-MPN discovery through
+  `ProductPricing`, independent cut-tape SKU confirmation through
+  `ProductDetails`, and normalized supplier observations with exact `Decimal`
+  price tiers (US/en/USD only).
 - Experimental PSU and op-amp rule packs (not physically qualified)
 - Typer `cci` and `circuitci` CLI entry points
 - Four legacy examples plus deterministic conditional-rule regressions
 
 **Not implemented:** general connectivity-aware analysis, architecture-feasibility
-qualification, arbitrary edit application, DigiKey/KiCad Happy integration, SPICE execution,
+qualification, arbitrary edit application, DigiKey integration into the CLI or
+feasibility evaluation, KiCad Happy integration, SPICE execution,
 measurement-plan generation/execution, physical measurement, production
 telemetry, or source-backed safety approval.
+
+## DigiKey product-information adapter (library only)
+
+`circuit_ci.providers.digikey` resolves one uncovered inventory requirement
+against DigiKey Product Information V4 using two-legged OAuth and at most two
+product reads: `ProductPricing` for exact-MPN discovery and `ProductDetails`
+for independent confirmation of the returned cut-tape SKU. Only US/en/USD
+cut-tape evidence is supported. It is deliberately separate from the offline
+7A evaluator: `DigikeyObservationV1` is never a `SearchObservationV1`, is never
+`SYNTHETIC_DIRECT`, and always states `live_procurement_qualified = false` and
+`physical_fit = UNVERIFIED`.
+
+Live access is an explicit constructor opt-in; ordinary construction performs
+no network access, and tests inject `httpx2.MockTransport` and are labeled
+`MOCK`. Credentials come from `CCI_DIGIKEY_*` settings (no implicit `.env`) or an
+explicitly invoked macOS Keychain loader that is never consulted on import, and
+every credential is held as a secret value. Requests are refused while
+wire-level HTTP logging is enabled, and observed quota exhaustion is latched
+for the client's lifetime; only documented numeric quota fields are preserved.
+Returned applied filters are preserved separately from requested ones: omitted
+false-valued filters stay unknown, and an unavailable tariff filter is never
+presented as a qualified exclusion. A historical SKU found in `OtherNames` is
+explanatory only and never becomes the current orderable SKU. Delivery dates,
+shipping, tax and landed cost remain unknown, as do datasheet content and
+physical compatibility.
+
+Its tests are synthetic implementation qualification. The separately executed
+7B production pilot is not repeated or established here, and this Python
+implementation is not live-qualified.
 
 **CLI reporter versus gate:** without `--gate`, both entry points preserve
 exit 0 after successfully delivering any valid engineering result, including
