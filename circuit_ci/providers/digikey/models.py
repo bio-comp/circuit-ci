@@ -686,6 +686,87 @@ class DigikeyQuotaEvidenceV1(StrictStateModel):
     retry_after: ProviderInt32 | None = None
 
 
+DigikeyAttemptResult = Literal[
+    "OK",
+    "UNAUTHORIZED",
+    "FORBIDDEN",
+    "NOT_FOUND",
+    "RATE_LIMITED",
+    "TIMEOUT",
+    "TRANSPORT_UNAVAILABLE",
+    "INVALID_RESPONSE",
+    "UNEXPECTED_HTTP_STATUS",
+    "REDIRECT_REJECTED",
+    "RESPONSE_TOO_LARGE",
+]
+
+_ATTEMPT_STATUS = {
+    "OK": 200,
+    "UNAUTHORIZED": 401,
+    "FORBIDDEN": 403,
+    "NOT_FOUND": 404,
+    "RATE_LIMITED": 429,
+    "RESPONSE_TOO_LARGE": 200,
+}
+
+_ATTEMPT_OUTCOME: dict[DigikeyAttemptResult, DigikeyOutcome] = {
+    "UNAUTHORIZED": "UNAUTHORIZED",
+    "FORBIDDEN": "FORBIDDEN",
+    "NOT_FOUND": "NOT_FOUND",
+    "RATE_LIMITED": "RATE_LIMITED",
+    "TIMEOUT": "TIMEOUT",
+    "TRANSPORT_UNAVAILABLE": "UNAVAILABLE",
+    "INVALID_RESPONSE": "INVALID_RESPONSE",
+    "UNEXPECTED_HTTP_STATUS": "UNEXPECTED_STATUS",
+    "REDIRECT_REJECTED": "REDIRECT_REJECTED",
+    "RESPONSE_TOO_LARGE": "RESPONSE_TOO_LARGE",
+}
+
+
+class DigikeyAttemptEvidenceV1(StrictStateModel):
+    """One actual attempt, including pre-header failure and consumed-body validation.
+
+    Quota values stay in quota_evidence, positionally paired with attempts
+    that received headers. This preserves identical headers on distinct retries.
+    Result is unset only while the internal attempt is in progress.
+    """
+
+    operation: DigikeyEndpoint
+    http_status: int | None = None
+    result: DigikeyAttemptResult | None = None
+
+    @property
+    def payload_validated(self) -> bool:
+        return self.result == "OK"
+
+    @model_validator(mode="after")
+    def _result_status(self) -> Self:
+        result, status = self.result, self.http_status
+        if result in _ATTEMPT_STATUS and _ATTEMPT_STATUS[result] != status:
+            raise ValueError("attempt result disagrees with its HTTP status")
+        if result == "REDIRECT_REJECTED" and (status is None or not 300 <= status < 400):
+            raise ValueError("redirect attempt requires a redirect response")
+        if result == "UNEXPECTED_HTTP_STATUS" and (
+            status is None or status in {200, 401, 403, 404, 429} or 300 <= status < 400
+        ):
+            raise ValueError("unclassified attempt requires an unexpected HTTP status")
+        if result in {"TIMEOUT", "TRANSPORT_UNAVAILABLE", "INVALID_RESPONSE"} and status not in (
+            None,
+            200,
+        ):
+            raise ValueError("body or transport failure cannot claim a classified HTTP status")
+        return self
+
+
+@dataclass(frozen=True)
+class _AttemptHistory:
+    completed: set[DigikeyEndpoint]
+    last_was_retry: bool
+    quota_latched: bool
+    retry_used: bool
+    oauth_count: int
+
+
 class DigikeyGapRequestV1(StrictStateModel):
     """One uncovered inventory requirement and optional exact SKU constraints."""
 
@@ -772,20 +853,33 @@ _FAILURE_OUTCOMES = {
 
 _NEGATIVE_OUTCOMES = {"NO_MATCH", "MISMATCH"}
 
-_SELECTED_FACT_FIELDS = (
+# Field ownership follows the resolution lifecycle; the same groups apply
+# to every outcome, including partial and failed observations.
+_DETAILS_LIFECYCLE_FIELDS = (
+    "lifecycle_status",
+    "product_discontinued",
+    "product_end_of_life",
+    "pricing_is_discontinued",
+    "pricing_is_obsolete",
+    "pricing_is_end_of_life",
+)
+_DETAILS_VARIANT_FIELDS = (
     "selected_current_sku",
-    "details_requested_sku",
     "packaging_name",
     "packaging",
+    "supplier_name",
     "observed_manufacturer",
     "observed_mpn",
+    "marketplace",
+    "tariff_active",
     "available_quantity",
     "standard_package_quantity",
     "minimum_order_quantity",
     "max_distribution_quantity",
-    "product_url",
-    "catalog_item_id",
+    "manufacturer_lead_weeks",
+    "datasheet_url",
 )
+
 
 _FAILURE_REASON_REQUIRED: dict[str, set[str]] = {
     "UNAUTHORIZED": {"UNAUTHORIZED"},
@@ -838,6 +932,7 @@ class DigikeyObservationV1(StrictStateModel):
     required_current_sku: ExactIdentifier | None = None
     historical_sku_hint: ExactIdentifier | None = None
     historical_alias_evidence: Literal["OBSERVED", "NOT_OBSERVED", "UNKNOWN"] = "UNKNOWN"
+    historical_alias_population_inspected: bool = False
     selected_current_sku: ExactIdentifier | None = None
     details_requested_sku: ExactIdentifier | None = None
     packaging_name: NonblankText | None = None
@@ -872,6 +967,7 @@ class DigikeyObservationV1(StrictStateModel):
     coverage: Literal["COMPLETE", "LIMITED", "UNKNOWN"] = "UNKNOWN"
     coverage_limitations: list[DigikeyCoverageLimitation] = Field(default_factory=list)
     endpoint_provenance: list[DigikeyEndpoint] = Field(default_factory=list)
+    attempt_history: list[DigikeyAttemptEvidenceV1] = Field(default_factory=list)
     quota_evidence: list[DigikeyQuotaEvidenceV1] = Field(default_factory=list)
     transport_mode: Literal["MOCK", "LIVE", "OFFLINE"]
     http_status: int | None = None
@@ -921,54 +1017,15 @@ class DigikeyObservationV1(StrictStateModel):
         return False
 
     def _require_no_supplier_evidence(self) -> None:
-        """No request was made: preserve only request-side facts and unknowns."""
-        forbidden = (
-            "selected_current_sku",
-            "details_requested_sku",
-            "packaging_name",
-            "packaging",
-            "supplier_name",
-            "observed_manufacturer",
-            "observed_mpn",
-            "marketplace",
-            "tariff_active",
-            "region",
-            "language",
-            "currency",
-            "available_quantity",
-            "standard_package_quantity",
-            "minimum_order_quantity",
-            "max_distribution_quantity",
-            "lifecycle_status",
-            "product_discontinued",
-            "product_end_of_life",
-            "pricing_is_discontinued",
-            "pricing_is_obsolete",
-            "pricing_is_end_of_life",
-            "manufacturer_lead_weeks",
-            "product_url",
-            "datasheet_url",
-            "catalog_item_id",
-            "http_status",
-            "retry_after_seconds",
-        )
-        if any(getattr(self, field) is not None for field in forbidden):
-            raise ValueError("unobserved supplier facts are forbidden")
-        if self.standard_pricing or self.endpoint_provenance or self.quota_evidence:
+        """No-wire outcomes cannot claim attempts, response headers or status.
+
+        The shared stage validator checks all supplier fact groups, regardless
+        of whether the no-wire observation is MOCK, LIVE or OFFLINE.
+        """
+        if self.endpoint_provenance or self.quota_evidence or self.attempt_history:
             raise ValueError("unobserved supplier request evidence is forbidden")
-        if self.historical_alias_evidence != "UNKNOWN" or self.catalog_identity != "UNKNOWN":
-            raise ValueError("unobserved supplier identity evidence is forbidden")
-        if any(
-            v is not None
-            for v in (
-                self.applied_filters.is_in_stock,
-                self.applied_filters.exclude_marketplace,
-                self.applied_filters.exclude_tariff,
-            )
-        ):
-            raise ValueError("unobserved applied filters are forbidden")
-        if self.coverage != "UNKNOWN" or self.coverage_limitations:
-            raise ValueError("unobserved search coverage is forbidden")
+        if self.http_status is not None or self.retry_after_seconds is not None:
+            raise ValueError("unobserved HTTP response evidence is forbidden")
 
     @model_validator(mode="after")
     def _evidence_consistent(self) -> Self:
@@ -978,8 +1035,14 @@ class DigikeyObservationV1(StrictStateModel):
         elif self.uncovered_qty <= 0:
             raise ValueError("a positive uncovered quantity is required for supplier work")
 
-        if self.outcome == "NOT_NEEDED" or self.transport_mode == "OFFLINE":
+        if (
+            self.outcome == "NOT_NEEDED"
+            or self.transport_mode == "OFFLINE"
+            or not self.attempt_history
+        ):
             self._require_no_supplier_evidence()
+        if self.outcome == "HOLD" and not self.reasons:
+            raise ValueError("HOLD requires an applicable reason")
         if self.outcome == "NOT_NEEDED" and self.reasons:
             raise ValueError("NOT_NEEDED cannot carry supplier-search reasons")
         if self.transport_mode == "OFFLINE" and self.outcome != "NOT_NEEDED":
@@ -1023,43 +1086,10 @@ class DigikeyObservationV1(StrictStateModel):
         ) != (False, False, False):
             raise ValueError("requested filters must match the fixed 7C.1 query")
 
-        if self.historical_alias_evidence == "OBSERVED" and self.historical_sku_hint is None:
-            raise ValueError("observed historical alias requires a historical SKU hint")
-
-        if len(self.endpoint_provenance) != len(set(self.endpoint_provenance)):
-            raise ValueError("endpoint provenance must be unique")
-        provenance_set = set(self.endpoint_provenance)
-        for endpoint in self.endpoint_provenance:
-            if endpoint not in {"OAUTH2_TOKEN", "PRODUCT_PRICING", "PRODUCT_DETAILS"}:
-                raise ValueError("invalid endpoint provenance")
-        if "PRODUCT_DETAILS" in provenance_set and "PRODUCT_PRICING" not in provenance_set:
-            raise ValueError("details provenance requires pricing provenance")
-        if "PRODUCT_DETAILS" in provenance_set and "PRODUCT_PRICING" in provenance_set:
-            if self.endpoint_provenance.index("PRODUCT_PRICING") > self.endpoint_provenance.index(
-                "PRODUCT_DETAILS"
-            ):
-                raise ValueError("pricing must precede details in provenance")
-        for evidence in self.quota_evidence:
-            if evidence.operation not in provenance_set:
-                raise ValueError("quota evidence must reference an attempted endpoint")
+        history = self._validate_attempt_history()
+        self._require_stage_evidence(history.completed)
+        self._require_terminal_consistency(history)
         quota_ops = {evidence.operation for evidence in self.quota_evidence}
-        # Each response, including retries with identical headers, is retained.
-        # The bounded attempt budget permits two OAuth responses and no more
-        # than three product responses, with one additional retry on either.
-        oauth_count = sum(q.operation == "OAUTH2_TOKEN" for q in self.quota_evidence)
-        pricing_count = sum(q.operation == "PRODUCT_PRICING" for q in self.quota_evidence)
-        details_count = sum(q.operation == "PRODUCT_DETAILS" for q in self.quota_evidence)
-        if (
-            oauth_count > 2
-            or pricing_count > 2
-            or details_count > 2
-            or pricing_count + details_count > 3
-        ):
-            raise ValueError("quota observations exceed the bounded request budget")
-        if self.outcome == "MATCHED":
-            for endpoint in self.endpoint_provenance:
-                if endpoint not in quota_ops:
-                    raise ValueError("missing quota evidence for attempted endpoint")
 
         if self.coverage == "COMPLETE" and {
             "PRICING_TRUNCATED",
@@ -1111,29 +1141,288 @@ class DigikeyObservationV1(StrictStateModel):
             self._require_selection_failure(quota_ops)
         return self
 
+    def _validate_attempt_history(self) -> _AttemptHistory:
+        """Replay the bounded wire protocol, with quota paired at header arrival."""
+        history = self.attempt_history
+        if len(history) > 5:
+            raise ValueError("attempt history exceeds bounded request budget")
+        if (
+            list(dict.fromkeys(attempt.operation for attempt in history))
+            != self.endpoint_provenance
+        ):
+            raise ValueError("endpoint provenance must reflect first-attempt order")
+        received = [attempt.operation for attempt in history if attempt.http_status is not None]
+        if received != [quota.operation for quota in self.quota_evidence]:
+            raise ValueError("quota evidence must follow actual received-response order")
+
+        expected: DigikeyEndpoint | None = "PRODUCT_PRICING"
+        completed: set[DigikeyEndpoint] = set()
+        previous: DigikeyEndpoint | None = None
+        retry_pending = False
+        refreshed = False
+        retry_used = False
+        oauth_count = 0
+        terminal = False
+        last_was_retry = False
+        quota_latched = False
+        quotas = iter(self.quota_evidence)
+        for attempt in history:
+            if terminal or expected is None:
+                raise ValueError("attempt after terminal response or completed resolution")
+            if attempt.result is None:
+                raise ValueError("normalized attempt must have a terminal result")
+            operation = attempt.operation
+            last_was_retry = False
+            if operation == "OAUTH2_TOKEN":
+                oauth_count += 1
+                if oauth_count > 2 or previous == "OAUTH2_TOKEN":
+                    raise ValueError("invalid OAuth acquisition sequence")
+                if retry_pending:
+                    refreshed = attempt.payload_validated
+                if not attempt.payload_validated:
+                    terminal = True
+            else:
+                if operation != expected:
+                    raise ValueError("product attempts must follow pricing then details")
+                if retry_pending:
+                    if not refreshed or retry_used:
+                        raise ValueError("product retry requires intervening validated OAuth")
+                    retry_used = True
+                    last_was_retry = True
+                    retry_pending = False
+                    refreshed = False
+                if attempt.payload_validated:
+                    expected = "PRODUCT_DETAILS" if operation == "PRODUCT_PRICING" else None
+                elif attempt.http_status == 401 and not retry_used:
+                    retry_pending = True
+                    refreshed = False
+                else:
+                    terminal = True
+            if attempt.payload_validated:
+                completed.add(operation)
+            if attempt.http_status is not None:
+                quota = next(quotas)
+                if (
+                    attempt.http_status == 429
+                    or quota.rate_remaining == 0
+                    or quota.burst_remaining == 0
+                ):
+                    terminal = True
+                    quota_latched = True
+            previous = operation
+        return _AttemptHistory(completed, last_was_retry, quota_latched, retry_used, oauth_count)
+
+    def _require_stage_evidence(self, completed: set[DigikeyEndpoint]) -> None:
+        """Admit facts only after the stage that actually produces them."""
+        pricing = "PRODUCT_PRICING" in completed
+        details = "PRODUCT_DETAILS" in completed
+        local_reasons = {
+            "PACKAGING_UNSUPPORTED",
+            "INVALID_IDENTIFIER",
+            "REQUEST_BUDGET_EXHAUSTED",
+        } | set().union(*_FAILURE_REASON_REQUIRED.values())
+        if not pricing:
+            if set(self.reasons) - local_reasons:
+                raise ValueError("supplier observation reasons require validated pricing evidence")
+            if (
+                self.details_requested_sku is not None
+                or any(value is not None for value in (self.region, self.language, self.currency))
+                or self.coverage != "UNKNOWN"
+                or self.coverage_limitations
+                or self.historical_alias_population_inspected
+                or any(
+                    value is not None
+                    for value in (
+                        self.applied_filters.is_in_stock,
+                        self.applied_filters.exclude_marketplace,
+                        self.applied_filters.exclude_tariff,
+                    )
+                )
+            ):
+                raise ValueError("pricing facts require a validated pricing payload")
+        if self.historical_alias_population_inspected != (
+            self.historical_alias_evidence != "UNKNOWN"
+        ):
+            raise ValueError("alias evidence requires an inspected applicable alias population")
+        if self.historical_alias_population_inspected and (
+            self.historical_sku_hint is None or "EMPTY_SEARCH" in self.reasons
+        ):
+            raise ValueError("alias inspection requires a hint and nonempty applicable search")
+        if "PRODUCT_DETAILS" in self.endpoint_provenance and self.details_requested_sku is None:
+            raise ValueError("details attempt requires a pricing-selected candidate SKU")
+        if self.details_requested_sku is not None and (
+            self.required_current_sku is not None
+            and self.details_requested_sku != self.required_current_sku
+        ):
+            raise ValueError("details candidate must respect required current SKU")
+
+        if (
+            self.details_requested_sku is not None
+            and "PRODUCT_DETAILS" not in self.endpoint_provenance
+        ):
+            # Candidate selection precedes the details call, which can be refused
+            # locally or fail during OAuth. A pricing-stage semantic conclusion
+            # alone does not establish this candidate evidence.
+            if not (
+                self.outcome in _FAILURE_OUTCOMES - {"INVALID_RESPONSE"}
+                or (
+                    self.outcome == "INVALID_RESPONSE"
+                    and self.attempt_history[-1].operation == "OAUTH2_TOKEN"
+                )
+                or (self.outcome == "HOLD" and "REQUEST_BUDGET_EXHAUSTED" in self.reasons)
+            ):
+                raise ValueError("details candidate requires a reachable details acquisition")
+        if not details and {
+            "DETAILS_LOCALE_MISMATCH",
+            "DETAILS_LOCALE_UNKNOWN",
+            "DETAILS_MANUFACTURER_MISMATCH",
+            "DETAILS_MPN_MISMATCH",
+            "DETAILS_PACKAGE_DISAGREEMENT",
+            "DETAILS_SKU_AMBIGUOUS",
+            "SKU_DISAGREEMENT",
+            "CATALOG_IDENTITY_UNKNOWN",
+            "LIFECYCLE_CONFLICT",
+            "UNKNOWN_QUANTITY",
+            "ZERO_QUANTITY_AVAILABLE",
+            "UNKNOWN_MOQ",
+            "UNKNOWN_PRICE",
+            "UNKNOWN_DELIVERY",
+            "UNKNOWN_SHIPPING",
+            "UNKNOWN_LANDED_COST",
+            "UNKNOWN_ORDER_INCREMENT",
+        }.intersection(self.reasons):
+            raise ValueError("details-derived reasons require validated details evidence")
+
+        # The adapter may retain catalog evidence before selected variant facts,
+        # and lifecycle evidence before final quantity/price normalization.
+        has_lifecycle = any(getattr(self, name) is not None for name in _DETAILS_LIFECYCLE_FIELDS)
+        has_variant = any(
+            getattr(self, name) is not None for name in _DETAILS_VARIANT_FIELDS
+        ) or bool(self.standard_pricing)
+        has_catalog = (
+            self.catalog_identity != "UNKNOWN"
+            or self.catalog_item_id is not None
+            or self.product_url is not None
+        )
+        if not details and (
+            has_lifecycle
+            or has_variant
+            or has_catalog
+            or "DETAILS_LOCALE_UNUSABLE" in self.coverage_limitations
+            or "DATASHEET_URL_UNUSABLE" in self.coverage_limitations
+        ):
+            raise ValueError("details facts require a validated details payload")
+        if (has_variant or has_lifecycle) and self.catalog_identity != "CONFIRMED":
+            raise ValueError("selected details facts require confirmed catalog identity")
+        if has_variant and (
+            self.selected_current_sku is None
+            or self.selected_current_sku != self.details_requested_sku
+        ):
+            raise ValueError("selected variant facts require the pricing-selected details SKU")
+        if self.catalog_identity == "CONFIRMED" and {
+            "CATALOG_IDENTITY_MISMATCH",
+            "CATALOG_IDENTITY_MALFORMED",
+            "CATALOG_IDENTITY_UNKNOWN",
+        }.intersection(self.reasons):
+            raise ValueError("confirmed catalog identity contradicts catalog failure reason")
+        if (
+            self.outcome in {"MATCHED", "NO_MATCH", "MISMATCH", "AMBIGUOUS", "CONFLICT"}
+            and not pricing
+        ):
+            raise ValueError("supplier conclusion requires validated pricing evidence")
+        if self.outcome == "MATCHED" and not details:
+            raise ValueError("matched observation requires validated details evidence")
+        if (
+            self.outcome in {"NO_MATCH", "MISMATCH", "AMBIGUOUS"}
+            and self.details_requested_sku is not None
+        ):
+            raise ValueError("unselected pricing conclusion cannot claim a details candidate")
+        if self.outcome == "CONFLICT" and not details and self.details_requested_sku is not None:
+            raise ValueError("pricing conflict cannot claim a selected details candidate")
+
+    def _require_terminal_consistency(self, history: _AttemptHistory) -> None:
+        """Bind the conclusion to the terminal attempt or a reachable local refusal."""
+        if not self.attempt_history:
+            if self.outcome not in {"NOT_NEEDED", "HOLD", "UNAVAILABLE", "QUOTA_EXHAUSTED"}:
+                raise ValueError("supplier outcome requires an actual attempt")
+            if self.outcome == "HOLD" and (
+                not self.reasons
+                or not set(self.reasons)
+                <= {
+                    "PACKAGING_UNSUPPORTED",
+                    "INVALID_IDENTIFIER",
+                    "REQUEST_BUDGET_EXHAUSTED",
+                }
+            ):
+                raise ValueError("no-request hold cannot claim observed supplier reasons")
+            return
+
+        last = self.attempt_history[-1]
+        # Only these responses leave a possible next attempt: a validated body
+        # before resolution completes, or an ordinary product 401 before refresh.
+        ordinary_401 = (
+            last.result == "UNAUTHORIZED"
+            and last.operation != "OAUTH2_TOKEN"
+            and not history.last_was_retry
+        )
+        unfinished = "PRODUCT_DETAILS" not in history.completed
+        can_continue = unfinished and (last.payload_validated or ordinary_401)
+        if self.outcome == "QUOTA_EXHAUSTED":
+            if not can_continue or not history.quota_latched:
+                raise ValueError("local exhaustion requires a reachable latched-quota refusal")
+            return
+        if self.outcome == "HOLD" and "REQUEST_BUDGET_EXHAUSTED" in self.reasons:
+            if (
+                not can_continue
+                or history.quota_latched
+                or not (history.oauth_count == 2 or (ordinary_401 and history.retry_used))
+            ):
+                raise ValueError("request-budget refusal requires exhausted applicable budget")
+            return
+        if (
+            self.outcome == "UNAVAILABLE"
+            and self.http_status is None
+            and last.http_status is not None
+        ):
+            if not can_continue or history.quota_latched:
+                raise ValueError("local refusal cannot replace a terminal response")
+            return
+
+        if last.payload_validated:
+            if self.outcome in _FAILURE_OUTCOMES:
+                if (
+                    self.outcome != "INVALID_RESPONSE"
+                    or self.http_status != 200
+                    or last.operation == "OAUTH2_TOKEN"
+                ):
+                    raise ValueError("validated payload cannot represent a wire failure")
+            elif last.operation == "OAUTH2_TOKEN":
+                raise ValueError("OAuth success cannot establish a product conclusion")
+            return
+
+        # All actual failed attempts have their sanitized disposition recorded.
+        # A first product 401 must transition to refresh or an explicit local
+        # refusal, rather than being silently treated as the terminal retry.
+        if ordinary_401:
+            raise ValueError("ordinary product 401 requires refresh or an explicit local refusal")
+        result = last.result
+        if result is None or result == "OK" or self.outcome != _ATTEMPT_OUTCOME[result]:
+            raise ValueError("terminal outcome must match the actual failed attempt")
+        if self.http_status != last.http_status:
+            raise ValueError("terminal status must match the actual failed attempt")
+        if result == "NOT_FOUND":
+            expected_reason = (
+                "DETAILS_NOT_FOUND" if last.operation == "PRODUCT_DETAILS" else "NOT_FOUND"
+            )
+            if expected_reason not in self.reasons or (
+                {"DETAILS_NOT_FOUND", "NOT_FOUND"} - {expected_reason}
+            ).intersection(self.reasons):
+                raise ValueError("not-found reason must identify the terminal failed operation")
+        elif result not in self.reasons:
+            raise ValueError("terminal reason must match the actual failed attempt")
+
     def _require_failure_evidence(self, quota_ops: set[DigikeyEndpoint]) -> None:
-        expected_status = {
-            "UNAUTHORIZED": 401,
-            "FORBIDDEN": 403,
-            "NOT_FOUND": 404,
-            "RATE_LIMITED": 429,
-        }
         status = self.http_status
-        if self.outcome in expected_status and status != expected_status[self.outcome]:
-            raise ValueError("failure outcome requires its actual HTTP status")
-        if self.outcome == "REDIRECT_REJECTED" and (status is None or not 300 <= status < 400):
-            raise ValueError("redirect rejection requires a redirect response")
-        if self.outcome == "UNEXPECTED_STATUS" and (
-            status is None or status in {200, 401, 403, 404, 429} or 300 <= status < 400
-        ):
-            raise ValueError("unexpected-status outcome requires an unclassified response status")
-        if self.outcome in {"TIMEOUT", "UNAVAILABLE", "INVALID_RESPONSE"} and status not in (
-            None,
-            200,
-        ):
-            raise ValueError("body or transport failure cannot claim a classified response status")
-        if self.outcome == "RESPONSE_TOO_LARGE" and status != 200:
-            raise ValueError("body size rejection requires a successful response")
         if {"LIVE_ACCESS_NOT_ENABLED", "UNSAFE_WIRE_LOGGING"}.intersection(
             self.reasons
         ) and status is not None:
@@ -1149,8 +1438,6 @@ class DigikeyObservationV1(StrictStateModel):
             or self.retry_after_seconds != self.quota_evidence[-1].retry_after
         ):
             raise ValueError("retry interval must match the rate-limited response evidence")
-        if "DETAILS_NOT_FOUND" in self.reasons and "PRODUCT_DETAILS" not in quota_ops:
-            raise ValueError("details not found requires a details response")
         all_failure_reasons = set().union(*_FAILURE_REASON_REQUIRED.values())
         if (all_failure_reasons & set(self.reasons)) - _FAILURE_REASON_REQUIRED[self.outcome]:
             raise ValueError("failure reasons contradict the outcome")
@@ -1166,16 +1453,6 @@ class DigikeyObservationV1(StrictStateModel):
             "COVERAGE_UNKNOWN",
         }
         reasons = set(self.reasons)
-        if "PRODUCT_DETAILS" not in self.endpoint_provenance:
-            if (
-                any(getattr(self, field) is not None for field in _SELECTED_FACT_FIELDS)
-                or self.standard_pricing
-            ):
-                raise ValueError("unresolved pricing selection cannot carry selected variant facts")
-            if self.catalog_identity != "UNKNOWN":
-                raise ValueError(
-                    "unresolved pricing selection cannot claim normalized catalog identity"
-                )
         if self.outcome == "AMBIGUOUS":
             if "MULTIPLE_ELIGIBLE_VARIATIONS" not in reasons or reasons - (
                 context_reasons | {"MULTIPLE_ELIGIBLE_VARIATIONS"}
@@ -1335,36 +1612,6 @@ class DigikeyObservationV1(StrictStateModel):
         failure_reasons = set().union(*_FAILURE_REASON_REQUIRED.values())
         if failure_reasons.intersection(self.reasons):
             raise ValueError("negative outcomes cannot carry failure reasons")
-        if self.selected_current_sku is not None or self.details_requested_sku is not None:
-            raise ValueError("negative outcomes cannot carry selected variant facts")
-        if self.standard_pricing or self.available_quantity is not None:
-            raise ValueError("negative outcomes cannot carry selected pricing or quantity evidence")
-        if self.minimum_order_quantity is not None or self.max_distribution_quantity is not None:
-            raise ValueError("negative outcomes cannot carry selected quantity facts")
-        if self.standard_package_quantity is not None:
-            raise ValueError("negative outcomes cannot carry selected package facts")
-        for field in (
-            "supplier_name",
-            "observed_manufacturer",
-            "observed_mpn",
-            "packaging",
-            "packaging_name",
-            "marketplace",
-            "tariff_active",
-            "lifecycle_status",
-            "product_discontinued",
-            "product_end_of_life",
-            "pricing_is_discontinued",
-            "pricing_is_obsolete",
-            "pricing_is_end_of_life",
-            "manufacturer_lead_weeks",
-            "product_url",
-            "datasheet_url",
-        ):
-            if getattr(self, field) is not None:
-                raise ValueError("negative outcomes cannot carry selected supplier facts")
-        if self.catalog_identity != "UNKNOWN" or self.catalog_item_id is not None:
-            raise ValueError("negative outcomes cannot carry catalog identity evidence")
         reasons = set(self.reasons)
         if self.outcome == "NO_MATCH" and reasons != {"EMPTY_SEARCH"}:
             raise ValueError("NO_MATCH requires empty-search evidence")

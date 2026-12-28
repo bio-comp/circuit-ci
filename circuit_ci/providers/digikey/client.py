@@ -28,7 +28,8 @@ import httpx2
 from pydantic import BaseModel, ValidationError
 
 from .models import (
-    DigikeyDiagnosticReason,
+    DigikeyAttemptEvidenceV1,
+    DigikeyAttemptResult,
     DigikeyDiagnosticV1,
     DigikeyEndpoint,
     DigikeyPricingResponseV1,
@@ -183,6 +184,7 @@ class RequestBudget:
     _oauth_requests: int
     quota_exhausted: bool
     attempted_endpoints: list[DigikeyEndpoint]
+    attempt_history: list[DigikeyAttemptEvidenceV1]
     quota_observations: list[DigikeyQuotaEvidenceV1]
     _COUNTER_NAMES: ClassVar[frozenset[str]] = frozenset(
         {
@@ -225,6 +227,7 @@ class RequestBudget:
         )
         self.quota_exhausted = False
         self.attempted_endpoints: list[DigikeyEndpoint] = []
+        self.attempt_history: list[DigikeyAttemptEvidenceV1] = []
         self.quota_observations: list[DigikeyQuotaEvidenceV1] = []
 
     @staticmethod
@@ -524,9 +527,15 @@ class DigikeyClient:
         operation: DigikeyEndpoint,
         http_status: int | None,
         outcome: Literal["SUCCESS", "REJECTED", "UNAVAILABLE"],
-        reason_code: DigikeyDiagnosticReason,
+        reason_code: DigikeyAttemptResult | Literal["UNSAFE_WIRE_LOGGING"],
         headers: httpx2.Headers | None = None,
+        *,
+        budget: RequestBudget | None = None,
     ) -> None:
+        if budget is not None and reason_code != "UNSAFE_WIRE_LOGGING":
+            budget.attempt_history[-1] = DigikeyAttemptEvidenceV1(
+                operation=operation, http_status=http_status, result=reason_code
+            )
         if self._diagnostics is None:
             return
         self._diagnostics(
@@ -576,6 +585,7 @@ class DigikeyClient:
         http = self._get_http()
         if operation not in budget.attempted_endpoints:
             budget.attempted_endpoints.append(operation)
+        budget.attempt_history.append(DigikeyAttemptEvidenceV1(operation=operation))
         status: int | None = None
         response_headers: httpx2.Headers | None = None
         result: tuple[int, httpx2.Headers, bytes] | None = None
@@ -584,7 +594,7 @@ class DigikeyClient:
             tuple[
                 DigikeyClientError,
                 Literal["SUCCESS", "REJECTED", "UNAVAILABLE"],
-                DigikeyDiagnosticReason,
+                DigikeyAttemptResult,
             ]
             | None
         ) = None
@@ -592,12 +602,22 @@ class DigikeyClient:
             with http.stream(method, path, headers=headers, data=data, params=params) as response:
                 status = response.status_code
                 response_headers = response.headers
+                budget.attempt_history[-1] = DigikeyAttemptEvidenceV1(
+                    operation=operation, http_status=status
+                )
                 self._record_quota(response_headers, budget, operation)
                 if status == 429:
                     budget.quota_exhausted = True
                     self._quota_exhausted = True
                 if 300 <= status < 400:
-                    self._emit(operation, status, "REJECTED", "REDIRECT_REJECTED", response_headers)
+                    self._emit(
+                        operation,
+                        status,
+                        "REJECTED",
+                        "REDIRECT_REJECTED",
+                        response_headers,
+                        budget=budget,
+                    )
                     decided_failure = DigikeyRedirectRejected(status)
                 elif status != 200:
                     # Never decode an error body: status and safe headers classify it.
@@ -606,7 +626,12 @@ class DigikeyClient:
                     declared = _content_length(response_headers)
                     if declared is not None and declared > MAX_RESPONSE_BODY_BYTES:
                         self._emit(
-                            operation, status, "REJECTED", "RESPONSE_TOO_LARGE", response_headers
+                            operation,
+                            status,
+                            "REJECTED",
+                            "RESPONSE_TOO_LARGE",
+                            response_headers,
+                            budget=budget,
                         )
                         decided_failure = DigikeyResponseTooLarge(status)
                     else:
@@ -621,6 +646,7 @@ class DigikeyClient:
                                     "REJECTED",
                                     "RESPONSE_TOO_LARGE",
                                     response_headers,
+                                    budget=budget,
                                 )
                                 decided_failure = DigikeyResponseTooLarge(status)
                                 break
@@ -649,10 +675,18 @@ class DigikeyClient:
             raise decided_failure.at_operation(operation)
         if transport_failure is not None:
             error, outcome, reason = transport_failure
-            self._emit(operation, status, outcome, reason, response_headers)
+            self._emit(operation, status, outcome, reason, response_headers, budget=budget)
             raise error.at_operation(operation)
         if result is None:
-            raise DigikeyUnavailable().at_operation(operation)
+            self._emit(
+                operation,
+                status,
+                "UNAVAILABLE",
+                "TRANSPORT_UNAVAILABLE",
+                response_headers,
+                budget=budget,
+            )
+            raise DigikeyUnavailable(status).at_operation(operation)
         return result
 
     def _classify_failure(
@@ -663,20 +697,20 @@ class DigikeyClient:
         budget: RequestBudget,
     ) -> None:
         if status == 401:
-            self._emit(operation, status, "REJECTED", "UNAUTHORIZED", headers)
+            self._emit(operation, status, "REJECTED", "UNAUTHORIZED", headers, budget=budget)
             raise DigikeyUnauthorized().at_operation(operation)
         if status == 403:
-            self._emit(operation, status, "REJECTED", "FORBIDDEN", headers)
+            self._emit(operation, status, "REJECTED", "FORBIDDEN", headers, budget=budget)
             raise DigikeyForbidden().at_operation(operation)
         if status == 404:
-            self._emit(operation, status, "REJECTED", "NOT_FOUND", headers)
+            self._emit(operation, status, "REJECTED", "NOT_FOUND", headers, budget=budget)
             raise DigikeyNotFound().at_operation(operation)
         if status == 429:
             budget.quota_exhausted = True
             self._quota_exhausted = True
-            self._emit(operation, status, "REJECTED", "RATE_LIMITED", headers)
+            self._emit(operation, status, "REJECTED", "RATE_LIMITED", headers, budget=budget)
             raise DigikeyRateLimited(_retry_after(headers)).at_operation(operation)
-        self._emit(operation, status, "REJECTED", "UNEXPECTED_HTTP_STATUS", headers)
+        self._emit(operation, status, "REJECTED", "UNEXPECTED_HTTP_STATUS", headers, budget=budget)
         raise DigikeyUnexpectedStatus(status).at_operation(operation)
 
     def _parse_json(self, body: bytes) -> object:
@@ -733,21 +767,27 @@ class DigikeyClient:
         except (DigikeyInvalidResponse, ValidationError):
             parse_failure = DigikeyInvalidResponse(status)
         if parse_failure is not None:
-            self._emit("OAUTH2_TOKEN", status, "REJECTED", "INVALID_RESPONSE", headers)
+            self._emit(
+                "OAUTH2_TOKEN", status, "REJECTED", "INVALID_RESPONSE", headers, budget=budget
+            )
             raise parse_failure.at_operation("OAUTH2_TOKEN")
         expires_in = parsed.expires_in
         if expires_in <= TOKEN_EXPIRY_SAFETY_SECONDS or expires_in > MAX_PROVIDER_INTEGER:
-            self._emit("OAUTH2_TOKEN", status, "REJECTED", "INVALID_RESPONSE", headers)
+            self._emit(
+                "OAUTH2_TOKEN", status, "REJECTED", "INVALID_RESPONSE", headers, budget=budget
+            )
             raise DigikeyInvalidResponse(status).at_operation("OAUTH2_TOKEN")
         deadline = request_start + expires_in - TOKEN_EXPIRY_SAFETY_SECONDS
         if self._clock() >= deadline:
-            self._emit("OAUTH2_TOKEN", status, "REJECTED", "INVALID_RESPONSE", headers)
+            self._emit(
+                "OAUTH2_TOKEN", status, "REJECTED", "INVALID_RESPONSE", headers, budget=budget
+            )
             raise DigikeyInvalidResponse(status).at_operation("OAUTH2_TOKEN")
         self._token = _AccessToken(
             value=parsed.access_token.get_secret_value(),
             expires_at=deadline,
         )
-        self._emit("OAUTH2_TOKEN", status, "SUCCESS", "OK", headers)
+        self._emit("OAUTH2_TOKEN", status, "SUCCESS", "OK", headers, budget=budget)
         return self._token.value
 
     def _product_request(
@@ -776,7 +816,7 @@ class DigikeyClient:
             params=params,
         )
         if status == 401:
-            self._emit(operation, status, "REJECTED", "UNAUTHORIZED", headers)
+            self._emit(operation, status, "REJECTED", "UNAUTHORIZED", headers, budget=budget)
             if self._quota_exhausted or budget.quota_exhausted:
                 raise DigikeyQuotaExhausted()
             self._token = None
@@ -800,9 +840,9 @@ class DigikeyClient:
         except (DigikeyInvalidResponse, ValidationError):
             parse_failure = DigikeyInvalidResponse(status)
         if parse_failure is not None:
-            self._emit(operation, status, "REJECTED", "INVALID_RESPONSE", headers)
+            self._emit(operation, status, "REJECTED", "INVALID_RESPONSE", headers, budget=budget)
             raise parse_failure.at_operation(operation)
-        self._emit(operation, status, "SUCCESS", "OK", headers)
+        self._emit(operation, status, "SUCCESS", "OK", headers, budget=budget)
         return DigikeyResponse(status_code=status, payload=payload)
 
     def fetch_pricing(

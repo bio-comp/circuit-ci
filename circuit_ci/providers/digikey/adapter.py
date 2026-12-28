@@ -79,6 +79,7 @@ class _ObservationFields(_RequiredObservationFields, total=False):
     required_current_sku: str | None
     historical_sku_hint: str | None
     historical_alias_evidence: Literal["OBSERVED", "NOT_OBSERVED", "UNKNOWN"]
+    historical_alias_population_inspected: bool
     selected_current_sku: str | None
     details_requested_sku: str | None
     packaging_name: str | None
@@ -155,6 +156,7 @@ class _ObservationBuilder:
             "endpoint_provenance": (
                 [] if self.budget is None else list(self.budget.attempted_endpoints)
             ),
+            "attempt_history": ([] if self.budget is None else list(self.budget.attempt_history)),
             "quota_evidence": ([] if self.budget is None else list(self.budget.quota_observations)),
             "http_status": resolved_status,
             "retry_after_seconds": retry_after_seconds,
@@ -690,9 +692,9 @@ def _resolve_gap_validated(
         return builder.observe("HOLD", ("EMPTY_SEARCH",))
 
     selection = _select_variation(pricing, validated)
-    builder.fields["historical_alias_evidence"] = _alias_evidence(
-        pricing, validated, selection.product
-    )
+    alias_evidence = _alias_evidence(pricing, validated, selection.product)
+    builder.fields["historical_alias_evidence"] = alias_evidence
+    builder.fields["historical_alias_population_inspected"] = alias_evidence != "UNKNOWN"
     if selection.outcome != "ELIGIBLE":
         outcome = selection.outcome
         if outcome in ("NO_MATCH", "MISMATCH"):

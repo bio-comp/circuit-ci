@@ -1930,3 +1930,325 @@ def test_r5_integer_zero_lexeme_keeps_quantity_domain(token: str, outcome: str) 
     assert observation.outcome == outcome
     if outcome == "MATCHED":
         assert type(observation.available_quantity) is int and observation.available_quantity == 0
+
+
+# R6: exercise the actual wire lifecycle and reject contradictory records
+# even when the outcome and the older, aggregate provenance agree.
+@pytest.mark.parametrize("json_mode", [False, True])
+@pytest.mark.parametrize(
+    "base,mutation",
+    [
+        ("local", {"available_quantity": 42}),
+        ("local", {"supplier_name": "Fixture supplier"}),
+        ("local", {"catalog_identity": "MALFORMED"}),
+        ("oauth_failure", {"available_quantity": 42}),
+        ("oauth_failure", {"coverage": "COMPLETE"}),
+        ("pricing_failure", {"details_requested_sku": SKU}),
+        ("pricing_failure", {"lifecycle_status": "Active"}),
+        ("ambiguous", {"supplier_name": "Fixture supplier"}),
+        ("ambiguous", {"datasheet_url": DATASHEET_URL}),
+        ("ambiguous", {"lifecycle_status": "Active"}),
+        ("empty", {"historical_alias_evidence": "OBSERVED"}),
+        ("empty", {"historical_alias_evidence": "NOT_OBSERVED"}),
+        ("catalog_hold", {"reasons": ["COVERAGE_LIMITED", "CATALOG_IDENTITY_MISMATCH"]}),
+        ("matched", {"outcome": "RATE_LIMITED", "http_status": 429, "reasons": ["RATE_LIMITED"]}),
+        (
+            "matched",
+            {"outcome": "UNAVAILABLE", "http_status": None, "reasons": ["TRANSPORT_UNAVAILABLE"]},
+        ),
+    ],
+)
+def test_r6_ingress_stage_rejects_unsupported_facts(
+    base: str, mutation: dict[str, object], json_mode: bool
+) -> None:
+    if base == "local":
+        observation = run(make_request(packaging="REEL"), Supplier())
+    elif base == "oauth_failure":
+        with DigikeyClient(
+            settings(), transport=httpx2.MockTransport(lambda _: httpx2.Response(403))
+        ) as client:
+            observation = resolve_gap(make_request(), client)
+    elif base == "pricing_failure":
+        observation = run(make_request(), Supplier(pricing=httpx2.Response(403)))
+    elif base == "ambiguous":
+        pricing = pricing_payload(
+            products=[
+                pricing_product(
+                    ProductVariations=[
+                        pricing_variation(),
+                        pricing_variation(DigiKeyProductNumber=OTHER_SKU),
+                    ]
+                )
+            ],
+            products_count=1,
+        )
+        observation = run(make_request(), Supplier(pricing=pricing))
+        assert observation.outcome == "AMBIGUOUS"
+    elif base == "empty":
+        observation = run(
+            make_request(historical_sku=HISTORICAL_SKU),
+            Supplier(pricing=pricing_payload(products=[], products_count=0)),
+        )
+        assert observation.outcome == "NO_MATCH"
+    elif base == "catalog_hold":
+        observation = run(make_request(), Supplier(pricing=pricing_payload(products_count=2)))
+        assert observation.outcome == "HOLD" and observation.catalog_identity == "CONFIRMED"
+    else:
+        observation = matched_observation()
+    assert _r5_validate_mutation(observation, {}, json_mode) == observation
+    with pytest.raises(ValidationError):
+        _r5_validate_mutation(observation, mutation, json_mode)
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+@pytest.mark.parametrize(
+    "change", ["reverse", "early_rate", "early_burst", "extra_pricing", "first_order"]
+)
+def test_r6_ingress_response_order_and_latch(change: str, json_mode: bool) -> None:
+    observation = matched_observation()
+    quotas = [q.model_dump() for q in observation.quota_evidence]
+    mutation: dict[str, object] = {"quota_evidence": quotas}
+    if change == "reverse":
+        quotas[1], quotas[2] = quotas[2], quotas[1]
+    elif change == "early_rate":
+        quotas[0]["rate_remaining"] = 0
+    elif change == "early_burst":
+        quotas[1]["burst_remaining"] = 0
+    elif change == "extra_pricing":
+        quotas.insert(2, quotas[1].copy())
+    else:
+        mutation["endpoint_provenance"] = ["PRODUCT_PRICING", "PRODUCT_DETAILS", "OAUTH2_TOKEN"]
+    with pytest.raises(ValidationError):
+        _r5_validate_mutation(observation, mutation, json_mode)
+
+
+def _r6_sequence(
+    events: list[tuple[str, httpx2.Response | Exception]],
+    request: DigikeyGapRequestV1 | None = None,
+) -> DigikeyObservationV1:
+    pending = list(events)
+
+    def handler(http_request: httpx2.Request) -> httpx2.Response:
+        suffix, response = pending.pop(0)
+        assert http_request.url.path.endswith(suffix)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    with DigikeyClient(settings(), transport=httpx2.MockTransport(handler)) as client:
+        observation = resolve_gap(make_request() if request is None else request, client)
+    assert not pending
+    return observation
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+def test_r6_ingress_refresh_not_found_is_not_details_not_found(json_mode: bool) -> None:
+    observation = _r6_sequence(
+        [
+            ("/token", token_response()),
+            ("/pricing", json_response(pricing_payload())),
+            ("/productdetails", httpx2.Response(401)),
+            ("/token", httpx2.Response(404)),
+        ]
+    )
+    assert observation.outcome == "NOT_FOUND"
+    assert observation.reasons == ["NOT_FOUND"]
+    assert observation.details_requested_sku == SKU
+    assert _r5_validate_mutation(observation, {}, json_mode) == observation
+    with pytest.raises(ValidationError):
+        _r5_validate_mutation(observation, {"reasons": ["DETAILS_NOT_FOUND"]}, json_mode)
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+def test_r6_ingress_retry_after_cannot_bind_to_earlier_response(json_mode: bool) -> None:
+    observation = _r6_sequence(
+        [
+            ("/token", token_response()),
+            (
+                "/pricing",
+                httpx2.Response(200, text=encode(pricing_payload()), headers={"Retry-After": "11"}),
+            ),
+            ("/productdetails", httpx2.Response(429, headers={"Retry-After": "19"})),
+        ]
+    )
+    quotas = [quota.model_dump() for quota in observation.quota_evidence]
+    quotas[1], quotas[2] = quotas[2], quotas[1]
+    with pytest.raises(ValidationError):
+        _r5_validate_mutation(
+            observation, {"quota_evidence": quotas, "retry_after_seconds": 11}, json_mode
+        )
+
+
+@pytest.mark.parametrize("retry_endpoint", ["/pricing", "/productdetails"])
+def test_r6_retry_history_preserves_attempt_status_and_duplicate_quota(retry_endpoint: str) -> None:
+    normal = [
+        ("/token", token_response()),
+        ("/pricing", json_response(pricing_payload())),
+        ("/productdetails", json_response(details_payload())),
+    ]
+    index = 1 if retry_endpoint == "/pricing" else 2
+    events = (
+        normal[:index]
+        + [(retry_endpoint, httpx2.Response(401)), ("/token", token_response())]
+        + normal[index:]
+    )
+    observation = _r6_sequence(events)
+    operations = {
+        "/token": "OAUTH2_TOKEN",
+        "/pricing": "PRODUCT_PRICING",
+        "/productdetails": "PRODUCT_DETAILS",
+    }
+    assert observation.outcome == "MATCHED"
+    assert [(a.operation, a.http_status, a.result) for a in observation.attempt_history] == [
+        (
+            operations[suffix],
+            response.status_code,
+            "OK" if response.status_code == 200 else "UNAUTHORIZED",
+        )
+        for suffix, response in events
+    ]
+    retries = [q for q in observation.quota_evidence if q.operation == operations[retry_endpoint]]
+    assert len(retries) == 2 and retries[0] == retries[1]
+    assert DigikeyObservationV1.model_validate_json(observation.model_dump_json()) == observation
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "missing_refresh",
+        "wrong_first",
+        "after_terminal",
+        "pending",
+        "invalid_status",
+        "missing_history",
+    ],
+)
+def test_r6_coordinated_history_mutations_rejected(change: str, json_mode: bool) -> None:
+    observation = _r6_sequence(
+        [
+            ("/token", token_response()),
+            ("/pricing", httpx2.Response(401)),
+            ("/token", token_response()),
+            ("/pricing", json_response(pricing_payload())),
+            ("/productdetails", json_response(details_payload())),
+        ]
+    )
+    history = [a.model_dump() for a in observation.attempt_history]
+    quotas = [q.model_dump() for q in observation.quota_evidence]
+    if change == "missing_refresh":
+        del history[2]
+        del quotas[2]
+    elif change == "wrong_first":
+        history[0], history[1] = history[1], history[0]
+        quotas[0], quotas[1] = quotas[1], quotas[0]
+    elif change == "after_terminal":
+        history[1].update(http_status=403, result="FORBIDDEN")
+    elif change == "pending":
+        history[-1]["result"] = None
+    elif change == "invalid_status":
+        history[0]["http_status"] = 404
+    else:
+        history.clear()
+        quotas.clear()
+    mutation = {
+        "attempt_history": history,
+        "quota_evidence": quotas,
+        "endpoint_provenance": list(dict.fromkeys(a["operation"] for a in history)),
+    }
+    with pytest.raises(ValidationError):
+        _r5_validate_mutation(observation, mutation, json_mode)
+
+
+@pytest.mark.parametrize("phase", ["/pricing", "/productdetails"])
+@pytest.mark.parametrize("headers_received", [False, True])
+def test_r6_pre_and_post_header_attempts(phase: str, headers_received: bool) -> None:
+    class Interrupted(httpx2.SyncByteStream):
+        def __iter__(self):
+            yield b"{"
+            raise httpx2.ReadTimeout("synthetic interruption")
+
+    interrupted = (
+        httpx2.Response(200, stream=Interrupted(), headers={"X-RateLimit-Remaining": "5"})
+        if headers_received
+        else httpx2.ReadTimeout("synthetic pre-header interruption")
+    )
+    events: list[tuple[str, httpx2.Response | Exception]] = [("/token", token_response())]
+    if phase == "/productdetails":
+        events.append(("/pricing", json_response(pricing_payload())))
+    events.append((phase, interrupted))
+    observation = _r6_sequence(events)
+    assert observation.outcome == "TIMEOUT"
+    last = observation.attempt_history[-1]
+    assert last.operation == ("PRODUCT_PRICING" if phase == "/pricing" else "PRODUCT_DETAILS")
+    assert last.result == "TIMEOUT"
+    assert last.http_status == (200 if headers_received else None)
+    assert len(observation.quota_evidence) == len(events) - (not headers_received)
+    assert DigikeyObservationV1.model_validate_json(observation.model_dump_json()) == observation
+
+
+def test_r6_token_expiry_between_product_reads_is_not_a_retry() -> None:
+    now = 0.0
+    supplier = Supplier()
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal now
+        response = supplier(request)
+        if request.url.path.endswith("/pricing"):
+            now += 241
+        return response
+
+    with DigikeyClient(
+        settings(), transport=httpx2.MockTransport(handler), clock=lambda: now
+    ) as client:
+        observation = resolve_gap(make_request(), client)
+    assert observation.outcome == "MATCHED"
+    assert [a.operation for a in observation.attempt_history] == [
+        "OAUTH2_TOKEN",
+        "PRODUCT_PRICING",
+        "OAUTH2_TOKEN",
+        "PRODUCT_DETAILS",
+    ]
+    assert all(a.result == "OK" for a in observation.attempt_history)
+
+
+def test_r6_retry_budget_refusal_preserves_prior_pricing_evidence() -> None:
+    observation = _r6_sequence(
+        [
+            ("/token", token_response()),
+            ("/pricing", httpx2.Response(401)),
+            ("/token", token_response()),
+            ("/pricing", json_response(pricing_payload())),
+            ("/productdetails", httpx2.Response(401)),
+        ]
+    )
+    assert observation.outcome == "HOLD"
+    assert "REQUEST_BUDGET_EXHAUSTED" in observation.reasons
+    assert observation.details_requested_sku == SKU
+    assert observation.http_status is None
+    assert observation.attempt_history[-1].result == "UNAUTHORIZED"
+    assert DigikeyObservationV1.model_validate_json(observation.model_dump_json()) == observation
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+def test_r6_alias_inspection_preserved_for_packaging_mismatch(json_mode: bool) -> None:
+    pricing = pricing_payload(
+        products=[
+            pricing_product(
+                OtherNames=[HISTORICAL_SKU],
+                ProductVariations=[
+                    pricing_variation(PackageType={"Id": 3, "Name": "Tape & Reel (TR)"})
+                ],
+            )
+        ],
+        products_count=1,
+    )
+    observation = run(make_request(historical_sku=HISTORICAL_SKU), Supplier(pricing=pricing))
+    assert observation.outcome == "MISMATCH"
+    assert observation.historical_alias_evidence == "OBSERVED"
+    assert observation.historical_alias_population_inspected
+    assert _r5_validate_mutation(observation, {}, json_mode) == observation
+    with pytest.raises(ValidationError):
+        _r5_validate_mutation(
+            observation, {"historical_alias_population_inspected": False}, json_mode
+        )

@@ -545,19 +545,50 @@ quantities, price breaks and quota fields retain the same conservative int32
 bounds as the consumed wire fields (not universal supplier API limits); local
 demand and catalog identifiers have independent domains. Unsupported
 relaxed JSON validation options are rejected.
-Observation ingress enforces outcome-specific invariants (matched/negative/
-conflict/hold/not-needed/offline/failure), unique endpoint provenance order,
-quota-to-provenance consistency, and valid SKU/catalog/locale/filter evidence.
-Definitive negative and selection-failure conclusions require pricing-response
-evidence and applicable reasons; cross-endpoint conflicts require details
-response evidence. The quota record sequence retains duplicates from genuinely
-repeated requests, with at most two OAuth and three product responses (one
-product retry). Rate-limit and redirect outcomes require their corresponding
-HTTP statuses.
-Offline and not-needed observations retain request-side identity and hints but
-never claim returned supplier facts, known applied filters or search coverage.
-A failed current attempt preserves the received HTTP status if present, and never
-inherits a previous successful endpoint's status when no response was received.
+Observation ingress validates the reachable evidence lifecycle rather than
+inferring successful supplier work from endpoint names alone. The ordered
+`attempt_history` records each actual attempt's operation, received HTTP
+status (including absent headers), and sanitized terminal result. A result
+of `OK` means the consumed wire payload validated, not that all later
+semantic checks passed. No credentials, raw headers, or response bodies are
+stored in this history. The unique `endpoint_provenance` is the first-attempt
+projection, and `quota_evidence` pairs positionally with attempts that
+received headers. Identical quota observations are retained on real retries.
+The replay permits cached-token operation, a new token before details if
+the cached token expires, and one product retry after a 401 and intervening
+successful OAuth acquisition; it prohibits impossible ordering, later
+attempts after terminal failure or observed quota exhaustion, and attempts
+beyond the fixed budget. A 429 outcome and its retry interval are bound to the
+same terminal response. Endpoint-specific not-found reasons identify that
+actual failed operation, including when OAuth refresh follows a details 401.
+Local refusals preserve prior evidence without inventing a response status.
+
+Fact availability follows the validated payload stages. No-wire observations
+retain request identity and hints but cannot claim supplier facts. Validated
+pricing can establish coverage, applied filters, locale and a candidate for
+details; a failed details acquisition retains that earlier evidence without
+claiming details facts. Historical alias state requires an inspected applicable
+alias population (recorded by `historical_alias_population_inspected`); an
+empty search cannot claim alias presence or absence. A valid details payload
+may establish partial catalog or lifecycle evidence before final variant
+normalization. Selected quantity, price and other variant facts require the
+confirmed catalog and selected SKU. A confirmed catalog cannot carry a
+contradictory catalog failure reason. Definitive negatives and selection
+failures require validated pricing evidence, and cross-endpoint conflicts
+require validated details evidence. Unresolved and partial outcomes retain
+independent facts rather than forcing a match or a definitive negative.
+
+Both Python mapping and JSON ingestion enforce the same attempt and
+fact-stage contract. This pre-integration extension of the v1 observation
+adds `attempt_history` and `historical_alias_population_inspected`.
+Earlier records with endpoint/response evidence but no attempt history are
+rejected rather than guessing historical status, result, or order; regenerate
+them from the original authorized synthetic or supplier evidence. The
+projection is a consistency check, not proof of authentic supplier responses:
+a caller can still supply a coherent unauthenticated record. Offline and
+not-needed records require no attempts. A failed current attempt preserves
+its received status if present; no received headers or local refusal never
+inherits the previous response status.
 It never infers an order increment, a committed delivery date, shipping, tax or
 landed cost from MOQ, packaging or generic lead time; those fields are
 explicitly unobserved. A datasheet URL is a candidate link, not verified
