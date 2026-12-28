@@ -477,7 +477,8 @@ stream-close error occurs. Latching does not undo or bypass the response
 decision already received. Only the documented numeric quota fields
 (`X-RateLimit-*`, `X-BurstLimit-*`, `Retry-After`) are preserved, bounded to
 2,147,483,647; malformed, out-of-range or conflicting values are unknown. HTTP
-429 is reported with any valid numeric `Retry-After` preserved and is never
+429 is reported with any valid numeric `Retry-After` preserved, normalized to the same final response quota
+evidence, and is never
 slept on or retried.
 
 Pricing coverage follows a fixed decision table: an absent product count is

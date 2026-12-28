@@ -1142,6 +1142,13 @@ class DigikeyObservationV1(StrictStateModel):
             raise ValueError("local quota refusal cannot carry a response status")
         if status is not None and not quota_ops:
             raise ValueError("received HTTP status requires response evidence")
+        # The rate-limited response ends the operation: its observed header
+        # is the only allowed source of the normalized retry interval.
+        if self.outcome == "RATE_LIMITED" and (
+            not self.quota_evidence
+            or self.retry_after_seconds != self.quota_evidence[-1].retry_after
+        ):
+            raise ValueError("retry interval must match the rate-limited response evidence")
         if "DETAILS_NOT_FOUND" in self.reasons and "PRODUCT_DETAILS" not in quota_ops:
             raise ValueError("details not found requires a details response")
         all_failure_reasons = set().union(*_FAILURE_REASON_REQUIRED.values())

@@ -1886,3 +1886,47 @@ def test_r5_malformed_catalog_credentials_not_retained_but_valid_partial_url_is(
         parse_digikey_product_url(PRODUCT_URL.replace("fixture-parts", "fixture%20parts")).kind
         == "VALID"
     )
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+@pytest.mark.parametrize("retry_after", [None, 0, 31, 2147483647])
+def test_r5_rate_limit_retry_interval_matches_last_response(
+    json_mode: bool, retry_after: int | None
+) -> None:
+    headers = {} if retry_after is None else {"Retry-After": str(retry_after)}
+    observation = run(make_request(), Supplier(pricing=httpx2.Response(429, headers=headers)))
+    assert observation.outcome == "RATE_LIMITED"
+    assert (
+        observation.retry_after_seconds == observation.quota_evidence[-1].retry_after == retry_after
+    )
+    assert _r5_validate_mutation(observation, {}, json_mode) == observation
+    contradictory = None if retry_after is not None else 99
+    with pytest.raises(ValueError):
+        _r5_validate_mutation(observation, {"retry_after_seconds": contradictory}, json_mode)
+    if retry_after is not None:
+        with pytest.raises(ValueError):
+            _r5_validate_mutation(
+                observation, {"retry_after_seconds": (retry_after + 1) % 2147483648}, json_mode
+            )
+
+
+@pytest.mark.parametrize(
+    "token,outcome",
+    [
+        ("-0", "MATCHED"),
+        ("0", "MATCHED"),
+        ("0.0", "INVALID_RESPONSE"),
+        ("-0.0", "INVALID_RESPONSE"),
+        ("true", "INVALID_RESPONSE"),
+    ],
+)
+def test_r5_integer_zero_lexeme_keeps_quantity_domain(token: str, outcome: str) -> None:
+    raw = encode(details_payload())
+    assert '"QuantityAvailableforPackageType": 500' in raw
+    payload = raw.replace(
+        '"QuantityAvailableforPackageType": 500', '"QuantityAvailableforPackageType": ' + token, 1
+    )
+    observation = run(make_request(), Supplier(details=httpx2.Response(200, text=payload)))
+    assert observation.outcome == outcome
+    if outcome == "MATCHED":
+        assert type(observation.available_quantity) is int and observation.available_quantity == 0
