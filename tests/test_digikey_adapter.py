@@ -1273,3 +1273,24 @@ def test_r3d_json_ingress_semantics(mutation: str) -> None:
             payload["endpoint_provenance"].reverse()
     with pytest.raises(ValidationError):
         DigikeyObservationV1.model_validate_json(json.dumps(payload))
+
+
+def test_r4a_matched_reason_code_population_is_classified() -> None:
+    from typing import get_args
+
+    from circuit_ci.providers.digikey.models import _MATCH_INCOMPATIBLE_REASONS, DigikeyReasonCode
+
+    allowed = {
+        "UNKNOWN_PRICE",
+        "UNKNOWN_QUANTITY",
+        "UNKNOWN_MOQ",
+        "UNKNOWN_DELIVERY",
+        "UNKNOWN_SHIPPING",
+        "UNKNOWN_LANDED_COST",
+        "UNKNOWN_ORDER_INCREMENT",
+        "ZERO_QUANTITY_AVAILABLE",
+        "APPLIED_FILTER_UNKNOWN",
+        "TARIFF_FILTER_UNKNOWN",
+    }
+    reasons = set(get_args(DigikeyReasonCode))
+    assert reasons == _MATCH_INCOMPATIBLE_REASONS | allowed

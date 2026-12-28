@@ -93,9 +93,17 @@ class DigikeyRateLimited(DigikeyClientError):
 class DigikeyTimeout(DigikeyClientError):
     """The provider request timed out."""
 
+    def __init__(self, http_status: int | None = None) -> None:
+        super().__init__("DigiKey request timed out")
+        self.http_status = http_status
+
 
 class DigikeyUnavailable(DigikeyClientError):
     """The provider could not be reached or the client is closed."""
+
+    def __init__(self, http_status: int | None = None) -> None:
+        super().__init__("DigiKey unavailable")
+        self.http_status = http_status
 
 
 class DigikeyInvalidResponse(DigikeyClientError):
@@ -339,7 +347,18 @@ def _parse_bounded_decimal(value: str) -> Decimal:
     exponent_group = match.group(3)
     if exponent_group is not None and abs(int(exponent_group)) > MAX_NUMERIC_EXPONENT_ABS:
         raise ValueError("numeric exponent too large")
-    return Decimal(value)
+    decimal = Decimal(value)
+    if not decimal.is_finite():
+        raise ValueError("non-finite decimal")
+    digits = decimal.as_tuple().digits
+    if len(digits) > MAX_NUMERIC_MANTISSA_DIGITS:
+        raise ValueError("normalized mantissa too large")
+    if (
+        decimal != 0
+        and abs(decimal.adjusted()) > MAX_NUMERIC_EXPONENT_ABS + MAX_NUMERIC_MANTISSA_DIGITS
+    ):
+        raise ValueError("normalized exponent too large")
+    return decimal
 
 
 def validate_product_number(value: str) -> str:
@@ -589,7 +608,7 @@ class DigikeyClient:
                             result = (status, response_headers, b"".join(chunks))
         except httpx2.TimeoutException:
             if result is None and decided_failure is None:
-                transport_failure = (DigikeyTimeout(), "UNAVAILABLE", "TIMEOUT")
+                transport_failure = (DigikeyTimeout(status), "UNAVAILABLE", "TIMEOUT")
         except httpx2.DecodingError:
             if result is None and decided_failure is None:
                 transport_failure = (DigikeyInvalidResponse(status), "REJECTED", "INVALID_RESPONSE")
@@ -600,7 +619,11 @@ class DigikeyClient:
             # A close/read error after a complete response decision must not mask
             # the already-latched status/quota outcome.
             if result is None and decided_failure is None:
-                transport_failure = (DigikeyUnavailable(), "UNAVAILABLE", "TRANSPORT_UNAVAILABLE")
+                transport_failure = (
+                    DigikeyUnavailable(status),
+                    "UNAVAILABLE",
+                    "TRANSPORT_UNAVAILABLE",
+                )
         if decided_failure is not None:
             raise decided_failure
         if transport_failure is not None:

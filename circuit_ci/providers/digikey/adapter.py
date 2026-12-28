@@ -120,6 +120,7 @@ class _ObservationBuilder:
     reasons: list[DigikeyReasonCode] = field(default_factory=list)
     limitations: list[DigikeyCoverageLimitation] = field(default_factory=list)
     coverage: Literal["COMPLETE", "LIMITED", "UNKNOWN"] = "UNKNOWN"
+    http_status: int | None = None
 
     def observe(
         self,
@@ -129,6 +130,22 @@ class _ObservationBuilder:
         http_status: int | None = None,
         retry_after_seconds: int | None = None,
     ) -> DigikeyObservationV1:
+        failure_outcomes = {
+            "UNAUTHORIZED",
+            "FORBIDDEN",
+            "NOT_FOUND",
+            "RATE_LIMITED",
+            "TIMEOUT",
+            "UNAVAILABLE",
+            "INVALID_RESPONSE",
+            "UNEXPECTED_STATUS",
+            "REDIRECT_REJECTED",
+            "RESPONSE_TOO_LARGE",
+            "QUOTA_EXHAUSTED",
+        }
+        resolved_status = http_status
+        if resolved_status is None and outcome in failure_outcomes:
+            resolved_status = self.http_status
         payload: dict[str, object] = {
             **self.fields,
             "outcome": outcome,
@@ -139,7 +156,7 @@ class _ObservationBuilder:
                 [] if self.budget is None else list(self.budget.attempted_endpoints)
             ),
             "quota_evidence": ([] if self.budget is None else list(self.budget.quota_observations)),
-            "http_status": http_status,
+            "http_status": resolved_status,
             "retry_after_seconds": retry_after_seconds,
         }
         return DigikeyObservationV1.model_validate(payload)
@@ -484,6 +501,7 @@ def _select_variation(
                 sku = validate_product_number(raw_sku)
             except DigikeyInvalidIdentifier:
                 variation_reasons.append("INVALID_SKU")
+                potentially_eligible_missing_variation = True
                 continue
             if required_sku is not None and sku != required_sku:
                 variation_reasons.append("REQUIRED_SKU_MISMATCH")
@@ -565,7 +583,7 @@ def _failure(
     if isinstance(error, DigikeyRateLimited):
         return "RATE_LIMITED", "RATE_LIMITED", 429, error.retry_after_seconds
     if isinstance(error, DigikeyTimeout):
-        return "TIMEOUT", "TIMEOUT", None, None
+        return "TIMEOUT", "TIMEOUT", error.http_status, None
     if isinstance(error, DigikeyRedirectRejected):
         return "REDIRECT_REJECTED", "REDIRECT_REJECTED", error.http_status, None
     if isinstance(error, DigikeyResponseTooLarge):
@@ -585,7 +603,7 @@ def _failure(
     if isinstance(error, DigikeyUnexpectedStatus):
         return "UNEXPECTED_STATUS", "UNEXPECTED_HTTP_STATUS", error.status_code, None
     if isinstance(error, DigikeyUnavailable):
-        return "UNAVAILABLE", "TRANSPORT_UNAVAILABLE", None, None
+        return "UNAVAILABLE", "TRANSPORT_UNAVAILABLE", error.http_status, None
     return "UNAVAILABLE", "TRANSPORT_UNAVAILABLE", None, None
 
 
@@ -644,6 +662,7 @@ def _resolve_gap_validated(
         )
 
     pricing = pricing_call.payload
+    builder.http_status = pricing_call.status_code
     settings_used = pricing.SettingsUsed
     applied = _applied_filters(settings_used)
     locale = settings_used.SearchLocale if settings_used is not None else None
@@ -656,7 +675,9 @@ def _resolve_gap_validated(
     builder.coverage = coverage.coverage
     builder.limitations.extend(coverage.limitations)
     if coverage.contradictory:
-        return builder.observe("INVALID_RESPONSE", ("INVALID_RESPONSE",))
+        return builder.observe(
+            "INVALID_RESPONSE", ("INVALID_RESPONSE",), http_status=pricing_call.status_code
+        )
     builder.reasons = _filter_reasons(applied)
     if coverage.coverage == "LIMITED":
         builder.reasons.append("COVERAGE_LIMITED")
@@ -700,7 +721,9 @@ def _resolve_gap_validated(
     if sku is None:
         return builder.observe("HOLD", ("CURRENT_SKU_MISSING",))
     if not _unique_break_quantities(selected_variation.StandardPricing):
-        return builder.observe("INVALID_RESPONSE", ("INVALID_RESPONSE",))
+        return builder.observe(
+            "INVALID_RESPONSE", ("INVALID_RESPONSE",), http_status=pricing_call.status_code
+        )
     builder.fields["details_requested_sku"] = sku
     try:
         details_call = client.fetch_product_details(sku, budget)
@@ -713,6 +736,7 @@ def _resolve_gap_validated(
         )
 
     details = details_call.payload
+    builder.http_status = details_call.status_code
     product = details.Product
     details_locale = details.SearchLocaleUsed
     details_region, details_language, details_currency = _locale_values(details_locale)
@@ -796,7 +820,7 @@ def _resolve_gap_validated(
     builder.fields["catalog_item_id"] = (
         pricing_catalog.item_id if catalog_identity == "CONFIRMED" else None
     )
-    product_url = _digikey_product_url(product.ProductUrl)
+    product_url = _digikey_product_url(_evidence_text(product.ProductUrl))
     if product_url is not None:
         builder.fields["product_url"] = product_url
     if catalog_identity == "MISMATCH":
@@ -829,9 +853,11 @@ def _resolve_gap_validated(
 
     tiers = _price_tiers(variation.StandardPricing)
     if tiers is None:
-        return builder.observe("INVALID_RESPONSE", ("INVALID_RESPONSE",))
-    product_url = _digikey_product_url(product.ProductUrl)
-    datasheet_url = _https_url(product.DatasheetUrl)
+        return builder.observe(
+            "INVALID_RESPONSE", ("INVALID_RESPONSE",), http_status=details_call.status_code
+        )
+    product_url = _digikey_product_url(_evidence_text(product.ProductUrl))
+    datasheet_url = _https_url(_evidence_text(product.DatasheetUrl))
     if product.DatasheetUrl is not None and datasheet_url is None:
         builder.limitations.append("DATASHEET_URL_UNUSABLE")
     builder.fields["selected_current_sku"] = sku
