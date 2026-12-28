@@ -14,11 +14,13 @@ from urllib.parse import parse_qs
 
 import httpx2
 import pytest
+from pydantic import SecretStr
 
 from circuit_ci.providers.digikey.client import (
     DIGIKEY_ORIGIN,
     MAX_RESPONSE_BODY_BYTES,
     DigikeyClient,
+    DigikeyClientError,
     DigikeyForbidden,
     DigikeyInvalidIdentifier,
     DigikeyInvalidResponse,
@@ -995,3 +997,86 @@ def test_r4_keychain_decode_failure_is_sanitized() -> None:
     assert "SYNTHETIC-PRIVATE-TEST-MARKER" not in str(caught.value)
     assert caught.value.__cause__ is None
     assert caught.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    "field,invalid",
+    [
+        ("client_id", "PRIVATE-CONTROL\r\n"),
+        ("account_id", "PRIVATE-CONTROL\t"),
+        ("client_secret", "PRIVATE-SURROGATE\ud800"),
+    ],
+)
+def test_r5_credential_snapshot_revalidates_unchecked_copies(field: str, invalid: str) -> None:
+    original = settings()
+    harness = Harness()
+    with pytest.raises(ValueError):
+        setattr(original, field, SecretStr(invalid))
+    # model_copy(update=...) is explicitly unvalidated by Pydantic.
+    unchecked = original.model_copy(update={field: SecretStr(invalid)})
+    with pytest.raises(DigikeyCredentialError) as caught:
+        DigikeyClient(unchecked, transport=httpx2.MockTransport(harness))
+    assert "PRIVATE-" not in str(caught.value)
+    assert caught.value.__cause__ is None and caught.value.__context__ is None
+    assert harness.requests == []
+    with DigikeyClient(original, transport=httpx2.MockTransport(harness)) as client:
+        with pytest.raises(ValueError):
+            setattr(original, field, SecretStr(invalid))
+        fetch_pricing(client)
+    assert harness.count("/token") == harness.count("/pricing") == 1
+
+
+def test_r5_client_uses_detached_credential_snapshot_without_loading_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = settings()
+    harness = Harness()
+
+    def forbidden_settings_init(*args: object, **kwargs: object) -> None:
+        raise AssertionError("client must not consult settings sources again")
+
+    monkeypatch.setattr(DigikeySettings, "__init__", forbidden_settings_init)
+    with DigikeyClient(cfg, transport=httpx2.MockTransport(harness)) as client:
+        fetch_pricing(client)
+    assert harness.requests[-1].headers["x-digikey-client-id"] == CLIENT_ID
+
+
+class ShutdownFailureTransport(httpx2.MockTransport):
+    def __init__(self, handler: Callable[[httpx2.Request], httpx2.Response]) -> None:
+        super().__init__(handler)
+        self.closes = 0
+
+    def close(self) -> None:
+        self.closes += 1
+        raise httpx2.CloseError("PRIVATE-SHUTDOWN-MARKER")
+
+
+def test_r5_shutdown_failure_is_sanitized_and_client_closed() -> None:
+    harness = Harness()
+    transport = ShutdownFailureTransport(harness)
+    client = DigikeyClient(settings(), transport=transport)
+    fetch_pricing(client)
+    with pytest.raises(DigikeyClientError) as caught:
+        client.close()
+    assert "PRIVATE-SHUTDOWN-MARKER" not in str(caught.value)
+    assert caught.value.__cause__ is None and caught.value.__context__ is None
+    assert client._token is None
+    client.close()
+    assert transport.closes == 1
+    with pytest.raises(DigikeyUnavailable):
+        fetch_pricing(client)
+    assert harness.count("/pricing") == 1
+
+
+def test_r5_shutdown_failure_does_not_replace_primary_exception() -> None:
+    harness = Harness()
+    transport = ShutdownFailureTransport(harness)
+    primary = RuntimeError("synthetic primary failure")
+    with pytest.raises(RuntimeError) as caught:
+        with DigikeyClient(settings(), transport=transport) as client:
+            fetch_pricing(client)
+            raise primary
+    assert caught.value is primary
+    assert "DigiKey client shutdown also failed" in primary.__notes__
+    assert "PRIVATE-SHUTDOWN-MARKER" not in repr(primary.__notes__)
+    assert transport.closes == 1 and client._token is None

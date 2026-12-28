@@ -458,7 +458,11 @@ raw payloads are kept out of representations, diagnostics and public error
 messages. Credential text is validated for the intended transport
 representation (ASCII where header use requires it, UTF-8 encodability for
 secrets) and expected request-construction encoding failures are translated to
-sanitized typed errors without retaining sensitive exceptions. Bearer tokens are
+sanitized typed errors without retaining sensitive exceptions. Settings are
+immutable and each client takes a revalidated, detached credential snapshot
+without consulting configuration sources again. Shutdown clears authentication
+state and sanitizes supported transport close errors; context-manager cleanup
+retains a primary exception and records a safe shutdown-failure note. Bearer tokens are
 validated as printable ASCII without whitespace before use, and requests fail
 closed with a typed `UNSAFE_WIRE_LOGGING` outcome while `httpx2` INFO or
 `httpcore2` DEBUG wire logging is enabled.
@@ -488,9 +492,10 @@ negative.
 
 Catalog identity is extracted only from validated HTTPS DigiKey product-detail
 URLs with supported locale/path structure, no user information, no explicit
-port, no raw control characters, well-formed percent encoding, and a positive
+port, no raw or percent-encoded ASCII control characters, well-formed percent encoding, and a positive
 ASCII-decimal catalog ID. Missing, malformed and contradictory identity stay
-distinct. Returned distributor SKUs are validated before use. Lifecycle
+distinct. A rejected URL is not retained as a usable product link, while
+a valid independently returned details URL can remain partial evidence. Returned distributor SKUs are validated before use. Lifecycle
 evidence from both endpoints is preserved separately, and an active status
 combined with an explicit discontinued or end-of-life indication (including
 padded status text normalized consistently) is a typed conflict held for
@@ -502,7 +507,9 @@ not required to agree.
 Operational diagnostics record every attempted request exactly once: an initial
 401 remains visible after a successful retry, `SUCCESS` is emitted only after
 the consumed body validates, and endpoint provenance reflects actual requests
-rather than a cached token's earlier OAuth exchange.
+rather than a cached token's earlier OAuth exchange. Typed client failures carry
+the actual failed operation, including OAuth-refresh failures; only a details
+response can produce the details-specific not-found reason.
 
 The adapter preserves requested and applied filters separately. DigiKey can
 omit false-valued applied filters, so an omitted value is recorded as unknown
@@ -531,11 +538,21 @@ accepting Python-mapping string coercion or weakening wire numeric contracts.
 The defensive decimal domain is closed under canonical round-trip. Wire numbers
 retain a 128-digit mantissa and absolute lexical exponent bound of 128; normalized
 money at both Python and JSON ingress permits at most 128 coefficient digits and
-absolute stored and adjusted exponents of 256, without rounding. Unsupported
+absolute stored and adjusted exponents of 256, without rounding. Integer-form JSON negative zero preserves its monetary sign
+without changing integer quantity semantics. Provider-derived normalized integer
+quantities, price breaks and quota fields retain the same conservative int32
+bounds as the consumed wire fields (not universal supplier API limits); local
+demand and catalog identifiers have independent domains. Unsupported
 relaxed JSON validation options are rejected.
 Observation ingress enforces outcome-specific invariants (matched/negative/
 conflict/hold/not-needed/offline/failure), unique endpoint provenance order,
 quota-to-provenance consistency, and valid SKU/catalog/locale/filter evidence.
+Definitive negative and selection-failure conclusions require pricing-response
+evidence and applicable reasons; cross-endpoint conflicts require details
+response evidence. The quota record sequence retains duplicates from genuinely
+repeated requests, with at most two OAuth and three product responses (one
+product retry). Rate-limit and redirect outcomes require their corresponding
+HTTP statuses.
 Offline and not-needed observations retain request-side identity and hints but
 never claim returned supplier facts, known applied filters or search coverage.
 A failed current attempt preserves the received HTTP status if present, and never

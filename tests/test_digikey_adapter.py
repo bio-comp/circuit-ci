@@ -1625,3 +1625,264 @@ def test_r4_invalid_semantic_response_retains_received_status(case: str) -> None
     observation = run(make_request(), Supplier(pricing=pricing, details=details))
     assert observation.outcome == "INVALID_RESPONSE"
     assert observation.http_status == 200
+
+
+# R5 maintained regressions: test public ingress and real synthetic response
+# sequences rather than only exercising private classification helpers.
+def _r5_validate_mutation(
+    observation: DigikeyObservationV1, mutation: dict[str, object], json_mode: bool
+) -> DigikeyObservationV1:
+    payload = json.loads(observation.model_dump_json()) if json_mode else observation.model_dump()
+    payload.update(mutation)
+    if json_mode:
+        return DigikeyObservationV1.model_validate_json(json.dumps(payload))
+    return DigikeyObservationV1.model_validate(payload)
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        {"http_status": 429},
+        {"retry_after_seconds": 1},
+        {"quota_evidence": []},
+        {"reasons": ["INVALID_SKU"]},
+        {"outcome": "MISMATCH"},
+        {"catalog_identity": "MISMATCH"},
+        {"catalog_item_id": 1},
+        {"outcome": "AMBIGUOUS", "reasons": ["UNKNOWN_DELIVERY"]},
+        {"outcome": "CONFLICT", "reasons": ["UNKNOWN_DELIVERY"]},
+        {"outcome": "CONFLICT", "reasons": ["DETAILS_MPN_MISMATCH"]},
+    ],
+)
+def test_r5_negative_outcome_and_selection_evidence(
+    mutation: dict[str, object], json_mode: bool
+) -> None:
+    observation = run(
+        make_request(), Supplier(pricing=pricing_payload(products=[], products_count=0))
+    )
+    assert observation.outcome == "NO_MATCH"
+    assert _r5_validate_mutation(observation, {}, json_mode) == observation
+    with pytest.raises(ValueError):
+        _r5_validate_mutation(observation, mutation, json_mode)
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+def test_r5_offline_and_not_needed_cannot_claim_supplier_conclusions(json_mode: bool) -> None:
+    with DigikeyClient(settings()) as client:
+        offline = resolve_gap(make_request(), client)
+    no_work = run(make_request(gap=make_gap(uncovered=0)), Supplier())
+    for observation in (offline, no_work):
+        assert _r5_validate_mutation(observation, {}, json_mode) == observation
+    for mutation in (
+        {"outcome": "AMBIGUOUS", "reasons": ["MULTIPLE_ELIGIBLE_VARIATIONS"]},
+        {"outcome": "CONFLICT", "reasons": ["SKU_DISAGREEMENT"]},
+    ):
+        with pytest.raises(ValueError):
+            _r5_validate_mutation(offline, mutation, json_mode)
+    with pytest.raises(ValueError):
+        _r5_validate_mutation(no_work, {"reasons": ["EMPTY_SEARCH"]}, json_mode)
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+def test_r5_ambiguous_incomplete_page_is_valid_without_selected_facts(json_mode: bool) -> None:
+    pricing = pricing_payload(
+        products=[
+            pricing_product(
+                ProductVariations=[
+                    pricing_variation(),
+                    pricing_variation(DigiKeyProductNumber=OTHER_SKU),
+                ]
+            )
+        ],
+        products_count=2,
+    )
+    observation = run(make_request(), Supplier(pricing=pricing))
+    assert observation.outcome == "AMBIGUOUS" and observation.coverage == "LIMITED"
+    assert _r5_validate_mutation(observation, {}, json_mode) == observation
+    with pytest.raises(ValueError):
+        _r5_validate_mutation(observation, {"selected_current_sku": SKU}, json_mode)
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+@pytest.mark.parametrize(
+    "status,wrong_status", [(429, None), (302, 200), (500, 200), (403, None), (404, None)]
+)
+def test_r5_received_failure_status_is_required(
+    status: int, wrong_status: int | None, json_mode: bool
+) -> None:
+    observation = run(make_request(), Supplier(pricing=httpx2.Response(status)))
+    assert observation.http_status == status
+    assert _r5_validate_mutation(observation, {}, json_mode) == observation
+    with pytest.raises(ValueError):
+        _r5_validate_mutation(observation, {"http_status": wrong_status}, json_mode)
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+def test_r5_retry_preserves_identical_quota_records_but_cannot_exceed_budget(
+    json_mode: bool,
+) -> None:
+    supplier = Supplier()
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path.endswith("/productdetails") and supplier.count("/productdetails") == 0:
+            supplier.requests.append(request)
+            return httpx2.Response(401)
+        return supplier(request)
+
+    with DigikeyClient(settings(), transport=httpx2.MockTransport(handler)) as client:
+        observation = resolve_gap(make_request(), client)
+    assert observation.outcome == "MATCHED"
+    assert supplier.count("/token") == 2
+    assert supplier.count("/pricing") == 1
+    assert supplier.count("/productdetails") == 2
+    detail_quotas = [q for q in observation.quota_evidence if q.operation == "PRODUCT_DETAILS"]
+    assert len(detail_quotas) == 2 and detail_quotas[0] == detail_quotas[1]
+    assert _r5_validate_mutation(observation, {}, json_mode) == observation
+    quotas = [q.model_dump() for q in observation.quota_evidence]
+    for extra in (detail_quotas[0], observation.quota_evidence[0]):
+        with pytest.raises(ValueError):
+            _r5_validate_mutation(
+                observation, {"quota_evidence": quotas + [extra.model_dump()]}, json_mode
+            )
+
+
+@pytest.mark.parametrize("refresh_status", [403, 404, 429, 500])
+def test_r5_refresh_failure_uses_failed_oauth_operation(refresh_status: int) -> None:
+    supplier = Supplier()
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path.endswith("/productdetails"):
+            supplier.requests.append(request)
+            return httpx2.Response(401)
+        if request.url.path.endswith("/token") and supplier.count("/token") == 1:
+            supplier.requests.append(request)
+            return httpx2.Response(refresh_status)
+        return supplier(request)
+
+    events = []
+    with DigikeyClient(
+        settings(), transport=httpx2.MockTransport(handler), diagnostics=events.append
+    ) as client:
+        observation = resolve_gap(make_request(), client)
+    assert observation.http_status == refresh_status
+    assert "DETAILS_NOT_FOUND" not in observation.reasons
+    assert events[-1].operation == "OAUTH2_TOKEN" and events[-1].http_status == refresh_status
+    assert supplier.count("/productdetails") == 1 and supplier.count("/token") == 2
+    if refresh_status == 404:
+        assert observation.outcome == "NOT_FOUND" and "NOT_FOUND" in observation.reasons
+    genuine = run(make_request(), Supplier(details=httpx2.Response(404)))
+    assert genuine.outcome == "NOT_FOUND" and "DETAILS_NOT_FOUND" in genuine.reasons
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+@pytest.mark.parametrize(
+    "field",
+    [
+        "available_quantity",
+        "standard_package_quantity",
+        "minimum_order_quantity",
+        "max_distribution_quantity",
+    ],
+)
+def test_r5_normalized_quantity_bounds_match_wire_policy(field: str, json_mode: bool) -> None:
+    observation = matched_observation()
+    assert (
+        getattr(_r5_validate_mutation(observation, {field: 2147483647}, json_mode), field)
+        == 2147483647
+    )
+    for invalid in (2147483648, True, -1, "1"):
+        with pytest.raises(ValueError):
+            _r5_validate_mutation(observation, {field: invalid}, json_mode)
+    # Local uncovered demand belongs to a different domain.
+    assert (
+        _r5_validate_mutation(observation, {"uncovered_qty": 2147483648}, json_mode).uncovered_qty
+        == 2147483648
+    )
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+@pytest.mark.parametrize(
+    "field", ["rate_limit", "rate_remaining", "burst_limit", "burst_remaining", "retry_after"]
+)
+def test_r5_quota_counter_bounds(field: str, json_mode: bool) -> None:
+    observation = matched_observation()
+    quotas = [q.model_dump() for q in observation.quota_evidence]
+    quotas[-1][field] = 2147483647
+    valid = _r5_validate_mutation(observation, {"quota_evidence": quotas}, json_mode)
+    assert getattr(valid.quota_evidence[-1], field) == 2147483647
+    for invalid in (2147483648, True, -1):
+        quotas[-1][field] = invalid
+        with pytest.raises(ValueError):
+            _r5_validate_mutation(observation, {"quota_evidence": quotas}, json_mode)
+
+
+@pytest.mark.parametrize("quantity", [2147483648, True, 0, "1"])
+def test_r5_price_break_quantity_is_bounded_and_strict(quantity: object) -> None:
+    control = DigikeyPriceTierV1(break_quantity=2147483647, unit_price=Decimal("0.01"))
+    assert DigikeyPriceTierV1.model_validate_json(control.model_dump_json()) == control
+    mapping = {"break_quantity": quantity, "unit_price": Decimal("0.01")}
+    with pytest.raises(ValueError):
+        DigikeyPriceTierV1.model_validate(mapping)
+    with pytest.raises(ValueError):
+        DigikeyPriceTierV1.model_validate_json(json.dumps(mapping, default=str))
+
+
+@pytest.mark.parametrize("lexeme", ["0", "-0", "-0.0", "-0e3", "0.00"])
+def test_r5_monetary_lexeme_preserved_for_unit_and_total(lexeme: str) -> None:
+    details = details_payload()
+    only_details_variation(details)["StandardPricing"] = [price_tier(1, "0.0123", "0.0123")]
+    text = encode(details).replace("0.0123", lexeme)
+    observation = run(make_request(), Supplier(details=httpx2.Response(200, text=text)))
+    assert observation.outcome == "MATCHED"
+    restored = DigikeyObservationV1.model_validate_json(observation.model_dump_json())
+    tier = restored.standard_pricing[0]
+    assert tier.unit_price.as_tuple() == Decimal(lexeme).as_tuple()
+    assert (
+        tier.total_price is not None and tier.total_price.as_tuple() == Decimal(lexeme).as_tuple()
+    )
+
+
+@pytest.mark.parametrize(
+    "lexeme,outcome",
+    [("-0", "INVALID_RESPONSE"), ("0.0", "INVALID_RESPONSE"), ("true", "INVALID_RESPONSE")],
+)
+def test_r5_numeric_parser_does_not_weaken_positive_price_break_quantity(
+    lexeme: str, outcome: str
+) -> None:
+    text = encode(details_payload()).replace(
+        '"BreakQuantity": 1,', f'"BreakQuantity": {lexeme},', 1
+    )
+    observation = run(make_request(), Supplier(details=httpx2.Response(200, text=text)))
+    assert observation.outcome == outcome
+
+
+@pytest.mark.parametrize("escaped", [f"%{i:02X}" for i in range(32)] + ["%7F"])
+def test_r5_encoded_control_rejected_by_parser_adapter_and_ingress(escaped: str) -> None:
+    url = PRODUCT_URL.replace("fixture-parts", f"fixture{escaped}parts")
+    assert parse_digikey_product_url(url).kind == "MALFORMED"
+    details = details_payload()
+    only_details_product(details)["ProductUrl"] = url
+    observation = run(make_request(), Supplier(details=details))
+    assert observation.outcome == "HOLD" and observation.catalog_identity == "MALFORMED"
+    assert observation.product_url is None
+    for json_mode in (False, True):
+        with pytest.raises(ValueError):
+            _r5_validate_mutation(observation, {"product_url": url}, json_mode)
+
+
+def test_r5_malformed_catalog_credentials_not_retained_but_valid_partial_url_is() -> None:
+    url = PRODUCT_URL.replace("www.digikey.com", "fixture:PRIVATE-URL-MARKER@www.digikey.com")
+    details = details_payload()
+    only_details_product(details)["ProductUrl"] = url
+    observation = run(make_request(), Supplier(details=details))
+    assert observation.catalog_identity == "MALFORMED" and observation.product_url is None
+    assert "PRIVATE-URL-MARKER" not in observation.model_dump_json()
+    pricing = pricing_payload()
+    only_pricing_product(pricing)["ProductUrl"] = url
+    partial = run(make_request(), Supplier(pricing=pricing))
+    assert partial.catalog_identity == "MALFORMED" and partial.product_url == PRODUCT_URL
+    assert (
+        parse_digikey_product_url(PRODUCT_URL.replace("fixture-parts", "fixture%20parts")).kind
+        == "VALID"
+    )

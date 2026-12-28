@@ -21,7 +21,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from decimal import Decimal
 from types import TracebackType
-from typing import ClassVar, Generic, Literal, TypeVar
+from typing import ClassVar, Generic, Literal, Self, TypeVar
 from urllib.parse import quote
 
 import httpx2
@@ -36,6 +36,7 @@ from .models import (
     DigikeyQuotaEvidenceV1,
     DigikeySettings,
     DigikeyTokenResponseV1,
+    _NegativeZeroInt,
 )
 
 DIGIKEY_ORIGIN = "https://api.digikey.com"
@@ -64,6 +65,13 @@ _WIRE_LOGGER_LEVELS: tuple[tuple[str, int], ...] = (
 
 class DigikeyClientError(RuntimeError):
     """Sanitized base error for DigiKey client operations."""
+
+    operation: DigikeyEndpoint | None = None
+
+    def at_operation(self, operation: DigikeyEndpoint) -> Self:
+        """Attach only the actual failed endpoint, never a payload or request."""
+        self.operation = operation
+        return self
 
 
 class DigikeyLiveAccessNotEnabled(DigikeyClientError):
@@ -334,7 +342,7 @@ def _parse_bounded_int(value: str) -> int:
     digits = stripped.lstrip("0") or "0"
     if len(digits) > MAX_NUMERIC_MANTISSA_DIGITS:
         raise ValueError("integer mantissa too large")
-    return int(value)
+    return _NegativeZeroInt(0) if value == "-0" else int(value)
 
 
 def _parse_bounded_decimal(value: str) -> Decimal:
@@ -445,7 +453,9 @@ class DigikeyClient:
             raise ValueError("an injected transport and live access are mutually exclusive")
         if transport is not None and not isinstance(transport, httpx2.MockTransport):
             raise ValueError("only an httpx2.MockTransport may be injected")
-        self._settings = settings
+        # Revalidate even a settings instance made using unchecked copying,
+        # and keep the validated immutable instance rather than a caller alias.
+        self._settings = settings.validated_snapshot()
         self._transport = transport
         self._live = live is True
         self._clock = clock
@@ -473,14 +483,25 @@ class DigikeyClient:
         exc: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
-        self.close()
+        try:
+            self.close()
+        except DigikeyClientError:
+            if exc is None:
+                raise
+            exc.add_note("DigiKey client shutdown also failed")
 
     def close(self) -> None:
         self._closed = True
         self._token = None
         http, self._http = self._http, None
         if http is not None:
-            http.close()
+            failure = False
+            try:
+                http.close()
+            except httpx2.HTTPError:
+                failure = True
+            if failure:
+                raise DigikeyUnavailable()
 
     def _get_http(self) -> httpx2.Client:
         if self._closed:
@@ -625,13 +646,13 @@ class DigikeyClient:
                     "TRANSPORT_UNAVAILABLE",
                 )
         if decided_failure is not None:
-            raise decided_failure
+            raise decided_failure.at_operation(operation)
         if transport_failure is not None:
             error, outcome, reason = transport_failure
             self._emit(operation, status, outcome, reason, response_headers)
-            raise error
+            raise error.at_operation(operation)
         if result is None:
-            raise DigikeyUnavailable()
+            raise DigikeyUnavailable().at_operation(operation)
         return result
 
     def _classify_failure(
@@ -643,20 +664,20 @@ class DigikeyClient:
     ) -> None:
         if status == 401:
             self._emit(operation, status, "REJECTED", "UNAUTHORIZED", headers)
-            raise DigikeyUnauthorized()
+            raise DigikeyUnauthorized().at_operation(operation)
         if status == 403:
             self._emit(operation, status, "REJECTED", "FORBIDDEN", headers)
-            raise DigikeyForbidden()
+            raise DigikeyForbidden().at_operation(operation)
         if status == 404:
             self._emit(operation, status, "REJECTED", "NOT_FOUND", headers)
-            raise DigikeyNotFound()
+            raise DigikeyNotFound().at_operation(operation)
         if status == 429:
             budget.quota_exhausted = True
             self._quota_exhausted = True
             self._emit(operation, status, "REJECTED", "RATE_LIMITED", headers)
-            raise DigikeyRateLimited(_retry_after(headers))
+            raise DigikeyRateLimited(_retry_after(headers)).at_operation(operation)
         self._emit(operation, status, "REJECTED", "UNEXPECTED_HTTP_STATUS", headers)
-        raise DigikeyUnexpectedStatus(status)
+        raise DigikeyUnexpectedStatus(status).at_operation(operation)
 
     def _parse_json(self, body: bytes) -> object:
         decode_failure: DigikeyInvalidResponse | None = None
@@ -713,15 +734,15 @@ class DigikeyClient:
             parse_failure = DigikeyInvalidResponse(status)
         if parse_failure is not None:
             self._emit("OAUTH2_TOKEN", status, "REJECTED", "INVALID_RESPONSE", headers)
-            raise parse_failure
+            raise parse_failure.at_operation("OAUTH2_TOKEN")
         expires_in = parsed.expires_in
         if expires_in <= TOKEN_EXPIRY_SAFETY_SECONDS or expires_in > MAX_PROVIDER_INTEGER:
             self._emit("OAUTH2_TOKEN", status, "REJECTED", "INVALID_RESPONSE", headers)
-            raise DigikeyInvalidResponse(status)
+            raise DigikeyInvalidResponse(status).at_operation("OAUTH2_TOKEN")
         deadline = request_start + expires_in - TOKEN_EXPIRY_SAFETY_SECONDS
         if self._clock() >= deadline:
             self._emit("OAUTH2_TOKEN", status, "REJECTED", "INVALID_RESPONSE", headers)
-            raise DigikeyInvalidResponse(status)
+            raise DigikeyInvalidResponse(status).at_operation("OAUTH2_TOKEN")
         self._token = _AccessToken(
             value=parsed.access_token.get_secret_value(),
             expires_at=deadline,
@@ -780,7 +801,7 @@ class DigikeyClient:
             parse_failure = DigikeyInvalidResponse(status)
         if parse_failure is not None:
             self._emit(operation, status, "REJECTED", "INVALID_RESPONSE", headers)
-            raise parse_failure
+            raise parse_failure.at_operation(operation)
         self._emit(operation, status, "SUCCESS", "OK", headers)
         return DigikeyResponse(status_code=status, payload=payload)
 

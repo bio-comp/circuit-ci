@@ -284,16 +284,7 @@ def _https_url(value: str | None) -> str | None:
 
 
 def _digikey_product_url(value: str | None) -> str | None:
-    if value is None:
-        return None
-    try:
-        parsed = urlsplit(value)
-        host = parsed.hostname
-    except ValueError:
-        return None
-    if parsed.scheme != "https" or host not in ("www.digikey.com", "digikey.com"):
-        return None
-    return value
+    return value if parse_digikey_product_url(value).kind == "VALID" else None
 
 
 def _unique_break_quantities(tiers: list[DigikeyPriceBreakV1] | None) -> bool:
@@ -731,7 +722,7 @@ def _resolve_gap_validated(
         details_call = client.fetch_product_details(sku, budget)
     except DigikeyClientError as error:
         outcome, reason, status, retry_after = _failure(error)
-        if outcome == "NOT_FOUND":
+        if outcome == "NOT_FOUND" and error.operation == "PRODUCT_DETAILS":
             reason = "DETAILS_NOT_FOUND"
         return builder.observe(
             outcome, (reason,), http_status=status, retry_after_seconds=retry_after
