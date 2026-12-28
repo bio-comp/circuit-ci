@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Literal, TypedDict
+from typing import Any, Literal, TypedDict
 from urllib.parse import urlsplit
 
 from ...core.sourcing import Packaging
@@ -154,7 +154,13 @@ def _dedupe(values: list[DigikeyReasonCode]) -> list[DigikeyReasonCode]:
 
 
 def _evidence_text(value: str | None) -> str | None:
-    if value is None or not value.strip():
+    if value is None:
+        return None
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise DigikeyInvalidResponse()
+    if not value.strip():
         return None
     return value
 
@@ -413,15 +419,15 @@ def _select_variation(
     identity_reasons: list[DigikeyReasonCode] = []
     identity_products: list[DigikeyProductPricingV1] = []
     potentially_eligible_missing_identity = False
+    potentially_eligible_missing_variations = False
     for product in pricing.ProductPricings:
-        name = product.Manufacturer.Name if product.Manufacturer is not None else None
+        raw_name = product.Manufacturer.Name if product.Manufacturer is not None else None
+        name = _evidence_text(raw_name)
         manufacturer_known_wrong = name is not None and name != manufacturer
         manufacturer_missing = name is None
-        mpn_known_wrong = (
-            product.ManufacturerProductNumber is not None
-            and product.ManufacturerProductNumber != mpn
-        )
-        mpn_missing = product.ManufacturerProductNumber is None
+        raw_mpn = _evidence_text(product.ManufacturerProductNumber)
+        mpn_known_wrong = raw_mpn is not None and raw_mpn != mpn
+        mpn_missing = raw_mpn is None
 
         if manufacturer_missing:
             identity_reasons.append("MANUFACTURER_MISSING")
@@ -435,6 +441,8 @@ def _select_variation(
         definitively_ineligible = manufacturer_known_wrong or mpn_known_wrong
         if not definitively_ineligible and not manufacturer_missing and not mpn_missing:
             identity_products.append(product)
+            if product.ProductVariations is None:
+                potentially_eligible_missing_variations = True
         elif not definitively_ineligible and (manufacturer_missing or mpn_missing):
             potentially_eligible_missing_identity = True
     if not identity_products:
@@ -442,15 +450,24 @@ def _select_variation(
         if potentially_eligible_missing_identity:
             return _Selection("HOLD", tuple(reasons))
         return _Selection("MISMATCH", tuple(reasons))
-    if potentially_eligible_missing_identity:
-        return _Selection("HOLD", tuple(_dedupe(identity_reasons)))
+    if potentially_eligible_missing_identity or potentially_eligible_missing_variations:
+        hold_reasons = _dedupe(identity_reasons) or ["COVERAGE_LIMITED"]
+        return _Selection("HOLD", tuple(hold_reasons))
 
     eligible: list[tuple[DigikeyProductPricingV1, DigikeyPricingVariationV1]] = []
     variation_reasons: list[DigikeyReasonCode] = []
     potentially_eligible_missing_variation = False
     for product in identity_products:
-        for variation in product.ProductVariations or []:
-            package = variation.PackageType.Name if variation.PackageType is not None else None
+        variations = product.ProductVariations or []
+        if product.ProductVariations is None:
+            potentially_eligible_missing_variation = True
+            continue
+        for variation in variations:
+            package = (
+                _evidence_text(variation.PackageType.Name)
+                if variation.PackageType is not None
+                else None
+            )
             if package is None:
                 variation_reasons.append("PACKAGING_MISSING")
                 potentially_eligible_missing_variation = True
@@ -458,16 +475,15 @@ def _select_variation(
             if package not in _CUT_TAPE_NAMES:
                 variation_reasons.append("PACKAGING_MISMATCH")
                 continue
+            raw_sku = _evidence_text(variation.DigiKeyProductNumber)
+            if raw_sku is None:
+                variation_reasons.append("CURRENT_SKU_MISSING")
+                potentially_eligible_missing_variation = True
+                continue
             try:
-                sku = validate_product_number(variation.DigiKeyProductNumber or "")
+                sku = validate_product_number(raw_sku)
             except DigikeyInvalidIdentifier:
-                variation_reasons.append(
-                    "CURRENT_SKU_MISSING"
-                    if variation.DigiKeyProductNumber is None
-                    else "INVALID_SKU"
-                )
-                if variation.DigiKeyProductNumber is None:
-                    potentially_eligible_missing_variation = True
+                variation_reasons.append("INVALID_SKU")
                 continue
             if required_sku is not None and sku != required_sku:
                 variation_reasons.append("REQUIRED_SKU_MISMATCH")
@@ -516,7 +532,7 @@ def _lifecycle_conflict(
     ):
         return True
     status_text = _evidence_text(status)
-    normalized = status_text.lower() if status_text is not None else None
+    normalized = status_text.strip().lower() if status_text is not None else None
     if normalized == "active":
         return any(
             flag is True
@@ -551,9 +567,9 @@ def _failure(
     if isinstance(error, DigikeyTimeout):
         return "TIMEOUT", "TIMEOUT", None, None
     if isinstance(error, DigikeyRedirectRejected):
-        return "REDIRECT_REJECTED", "REDIRECT_REJECTED", None, None
+        return "REDIRECT_REJECTED", "REDIRECT_REJECTED", error.http_status, None
     if isinstance(error, DigikeyResponseTooLarge):
-        return "RESPONSE_TOO_LARGE", "RESPONSE_TOO_LARGE", None, None
+        return "RESPONSE_TOO_LARGE", "RESPONSE_TOO_LARGE", error.http_status, None
     if isinstance(error, DigikeyQuotaExhausted):
         return "QUOTA_EXHAUSTED", "QUOTA_EXHAUSTED", None, None
     if isinstance(error, DigikeyRequestBudgetExceeded):
@@ -565,7 +581,7 @@ def _failure(
     if isinstance(error, DigikeyUnsafeWireLogging):
         return "UNAVAILABLE", "UNSAFE_WIRE_LOGGING", None, None
     if isinstance(error, DigikeyInvalidResponse):
-        return "INVALID_RESPONSE", "INVALID_RESPONSE", None, None
+        return "INVALID_RESPONSE", "INVALID_RESPONSE", error.http_status, None
     if isinstance(error, DigikeyUnexpectedStatus):
         return "UNEXPECTED_STATUS", "UNEXPECTED_HTTP_STATUS", error.status_code, None
     if isinstance(error, DigikeyUnavailable):
@@ -597,6 +613,21 @@ def resolve_gap(request: DigikeyGapRequestV1, client: DigikeyClient) -> DigikeyO
             "observed_at": datetime.now(UTC),
         }
     )
+    try:
+        return _resolve_gap_validated(validated, requirement, builder, client)
+    except DigikeyInvalidResponse as error:
+        outcome, reason, status, retry_after = _failure(error)
+        return builder.observe(
+            outcome, (reason,), http_status=status, retry_after_seconds=retry_after
+        )
+
+
+def _resolve_gap_validated(
+    validated: DigikeyGapRequestV1,
+    requirement: Any,
+    builder: _ObservationBuilder,
+    client: DigikeyClient,
+) -> DigikeyObservationV1:
     if validated.gap.uncovered_qty == 0:
         return builder.observe("NOT_NEEDED")
     if validated.requested_packaging != "CUT_TAPE":
@@ -702,6 +733,16 @@ def resolve_gap(request: DigikeyGapRequestV1, client: DigikeyClient) -> DigikeyO
     manufacturer_name = product.Manufacturer.Name if product.Manufacturer is not None else None
     if manufacturer_name != requirement.part.manufacturer:
         conflicts.append("DETAILS_MANUFACTURER_MISMATCH")
+    pricing_manufacturer_id = (
+        selected_product.Manufacturer.Id if selected_product.Manufacturer is not None else None
+    )
+    details_manufacturer_id = product.Manufacturer.Id if product.Manufacturer is not None else None
+    if (
+        pricing_manufacturer_id is not None
+        and details_manufacturer_id is not None
+        and pricing_manufacturer_id != details_manufacturer_id
+    ):
+        conflicts.append("DETAILS_MANUFACTURER_MISMATCH")
     if product.ManufacturerProductNumber != requirement.part.mpn:
         conflicts.append("DETAILS_MPN_MISMATCH")
     matching = [
@@ -720,6 +761,21 @@ def resolve_gap(request: DigikeyGapRequestV1, client: DigikeyClient) -> DigikeyO
         else None
     )
     if variation is not None and package_name not in _CUT_TAPE_NAMES:
+        conflicts.append("DETAILS_PACKAGE_DISAGREEMENT")
+    pricing_package_id = (
+        selected_variation.PackageType.Id if selected_variation.PackageType is not None else None
+    )
+    details_package_id = (
+        variation.PackageType.Id
+        if variation is not None and variation.PackageType is not None
+        else None
+    )
+    if (
+        variation is not None
+        and pricing_package_id is not None
+        and details_package_id is not None
+        and pricing_package_id != details_package_id
+    ):
         conflicts.append("DETAILS_PACKAGE_DISAGREEMENT")
 
     pricing_catalog = _catalog_identity(selected_product.ProductUrl)

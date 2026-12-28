@@ -101,6 +101,10 @@ class DigikeyUnavailable(DigikeyClientError):
 class DigikeyInvalidResponse(DigikeyClientError):
     """The provider response was malformed or violated the consumed schema."""
 
+    def __init__(self, http_status: int | None = None) -> None:
+        super().__init__("invalid DigiKey response")
+        self.http_status = http_status
+
 
 class DigikeyUnexpectedStatus(DigikeyClientError):
     """The provider returned an unsupported HTTP status."""
@@ -113,9 +117,17 @@ class DigikeyUnexpectedStatus(DigikeyClientError):
 class DigikeyRedirectRejected(DigikeyClientError):
     """The provider attempted an HTTP redirect, which is never followed."""
 
+    def __init__(self, http_status: int | None = None) -> None:
+        super().__init__("DigiKey redirect rejected")
+        self.http_status = http_status
+
 
 class DigikeyResponseTooLarge(DigikeyClientError):
     """The decoded provider response exceeded the bounded body size."""
+
+    def __init__(self, http_status: int | None = None) -> None:
+        super().__init__("DigiKey response too large")
+        self.http_status = http_status
 
 
 class DigikeyQuotaExhausted(DigikeyClientError):
@@ -203,8 +215,8 @@ class RequestBudget:
     def _validate_counter(name: str, value: object, maximum: int) -> int:
         if isinstance(value, bool) or not isinstance(value, int):
             raise TypeError(f"{name} must be an int")
-        if value < 0 or value > maximum:
-            raise ValueError(f"{name} must be between 0 and {maximum}")
+        if value != 0:
+            raise ValueError(f"{name} must start at 0")
         return value
 
     def __setattr__(self, name: str, value: object) -> None:
@@ -408,13 +420,15 @@ class DigikeyClient:
         clock: Callable[[], float] = time.monotonic,
         diagnostics: Callable[[DigikeyDiagnosticV1], None] | None = None,
     ) -> None:
-        if transport is not None and live:
+        if not isinstance(live, bool):
+            raise TypeError("live must be an explicit bool")
+        if transport is not None and live is True:
             raise ValueError("an injected transport and live access are mutually exclusive")
         if transport is not None and not isinstance(transport, httpx2.MockTransport):
             raise ValueError("only an httpx2.MockTransport may be injected")
         self._settings = settings
         self._transport = transport
-        self._live = live
+        self._live = live is True
         self._clock = clock
         self._diagnostics = diagnostics
         self._http: httpx2.Client | None = None
@@ -495,23 +509,6 @@ class DigikeyClient:
             "X-DIGIKEY-Locale-Currency": "USD",
         }
 
-    def _note_quota(
-        self, headers: httpx2.Headers, budget: RequestBudget, operation: DigikeyEndpoint
-    ) -> None:
-        evidence = _quota_evidence(headers, operation)
-        budget.quota_observations.append(evidence)
-        if (
-            evidence.rate_remaining == 0
-            or evidence.burst_remaining == 0
-            or evidence.retry_after is not None
-            and (
-                # 429 is handled by caller; retry-after header alone is not exhaustion.
-                False
-            )
-        ):
-            budget.quota_exhausted = True
-            self._quota_exhausted = True
-
     def _record_quota(
         self, headers: httpx2.Headers, budget: RequestBudget, operation: DigikeyEndpoint
     ) -> DigikeyQuotaEvidenceV1:
@@ -541,6 +538,8 @@ class DigikeyClient:
             budget.attempted_endpoints.append(operation)
         status: int | None = None
         response_headers: httpx2.Headers | None = None
+        result: tuple[int, httpx2.Headers, bytes] | None = None
+        decided_failure: DigikeyClientError | None = None
         transport_failure: (
             tuple[
                 DigikeyClientError,
@@ -554,43 +553,63 @@ class DigikeyClient:
                 status = response.status_code
                 response_headers = response.headers
                 self._record_quota(response_headers, budget, operation)
+                if status == 429:
+                    budget.quota_exhausted = True
+                    self._quota_exhausted = True
                 if 300 <= status < 400:
                     self._emit(operation, status, "REJECTED", "REDIRECT_REJECTED", response_headers)
-                    raise DigikeyRedirectRejected()
-                if status != 200:
+                    decided_failure = DigikeyRedirectRejected(status)
+                elif status != 200:
                     # Never decode an error body: status and safe headers classify it.
-                    return status, response_headers, b""
-                declared = _content_length(response_headers)
-                if declared is not None and declared > MAX_RESPONSE_BODY_BYTES:
-                    self._emit(
-                        operation, status, "REJECTED", "RESPONSE_TOO_LARGE", response_headers
-                    )
-                    raise DigikeyResponseTooLarge()
-                chunks: list[bytes] = []
-                total = 0
-                for chunk in response.iter_bytes():
-                    total += len(chunk)
-                    if total > MAX_RESPONSE_BODY_BYTES:
+                    result = (status, response_headers, b"")
+                else:
+                    declared = _content_length(response_headers)
+                    if declared is not None and declared > MAX_RESPONSE_BODY_BYTES:
                         self._emit(
                             operation, status, "REJECTED", "RESPONSE_TOO_LARGE", response_headers
                         )
-                        raise DigikeyResponseTooLarge()
-                    chunks.append(chunk)
-        except (DigikeyRedirectRejected, DigikeyResponseTooLarge):
-            raise
+                        decided_failure = DigikeyResponseTooLarge(status)
+                    else:
+                        chunks: list[bytes] = []
+                        total = 0
+                        for chunk in response.iter_bytes():
+                            total += len(chunk)
+                            if total > MAX_RESPONSE_BODY_BYTES:
+                                self._emit(
+                                    operation,
+                                    status,
+                                    "REJECTED",
+                                    "RESPONSE_TOO_LARGE",
+                                    response_headers,
+                                )
+                                decided_failure = DigikeyResponseTooLarge(status)
+                                break
+                            chunks.append(chunk)
+                        if decided_failure is None:
+                            result = (status, response_headers, b"".join(chunks))
         except httpx2.TimeoutException:
-            transport_failure = (DigikeyTimeout(), "UNAVAILABLE", "TIMEOUT")
+            if result is None and decided_failure is None:
+                transport_failure = (DigikeyTimeout(), "UNAVAILABLE", "TIMEOUT")
         except httpx2.DecodingError:
-            transport_failure = (DigikeyInvalidResponse(), "REJECTED", "INVALID_RESPONSE")
+            if result is None and decided_failure is None:
+                transport_failure = (DigikeyInvalidResponse(status), "REJECTED", "INVALID_RESPONSE")
+        except UnicodeEncodeError:
+            if result is None and decided_failure is None:
+                transport_failure = (DigikeyInvalidResponse(status), "REJECTED", "INVALID_RESPONSE")
         except httpx2.RequestError:
-            transport_failure = (DigikeyUnavailable(), "UNAVAILABLE", "TRANSPORT_UNAVAILABLE")
+            # A close/read error after a complete response decision must not mask
+            # the already-latched status/quota outcome.
+            if result is None and decided_failure is None:
+                transport_failure = (DigikeyUnavailable(), "UNAVAILABLE", "TRANSPORT_UNAVAILABLE")
+        if decided_failure is not None:
+            raise decided_failure
         if transport_failure is not None:
             error, outcome, reason = transport_failure
             self._emit(operation, status, outcome, reason, response_headers)
             raise error
-        assert status is not None
-        assert response_headers is not None
-        return status, response_headers, b"".join(chunks)
+        if result is None:
+            raise DigikeyUnavailable()
+        return result
 
     def _classify_failure(
         self,
@@ -668,18 +687,18 @@ class DigikeyClient:
         try:
             parsed = DigikeyTokenResponseV1.model_validate(self._parse_json(body))
         except (DigikeyInvalidResponse, ValidationError):
-            parse_failure = DigikeyInvalidResponse()
+            parse_failure = DigikeyInvalidResponse(status)
         if parse_failure is not None:
             self._emit("OAUTH2_TOKEN", status, "REJECTED", "INVALID_RESPONSE", headers)
             raise parse_failure
         expires_in = parsed.expires_in
         if expires_in <= TOKEN_EXPIRY_SAFETY_SECONDS or expires_in > MAX_PROVIDER_INTEGER:
             self._emit("OAUTH2_TOKEN", status, "REJECTED", "INVALID_RESPONSE", headers)
-            raise DigikeyInvalidResponse()
+            raise DigikeyInvalidResponse(status)
         deadline = request_start + expires_in - TOKEN_EXPIRY_SAFETY_SECONDS
         if self._clock() >= deadline:
             self._emit("OAUTH2_TOKEN", status, "REJECTED", "INVALID_RESPONSE", headers)
-            raise DigikeyInvalidResponse()
+            raise DigikeyInvalidResponse(status)
         self._token = _AccessToken(
             value=parsed.access_token.get_secret_value(),
             expires_at=deadline,
@@ -735,7 +754,7 @@ class DigikeyClient:
         try:
             payload = model.model_validate(self._parse_json(body))
         except (DigikeyInvalidResponse, ValidationError):
-            parse_failure = DigikeyInvalidResponse()
+            parse_failure = DigikeyInvalidResponse(status)
         if parse_failure is not None:
             self._emit(operation, status, "REJECTED", "INVALID_RESPONSE", headers)
             raise parse_failure

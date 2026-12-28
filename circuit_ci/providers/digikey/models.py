@@ -36,6 +36,7 @@ from ...core.sourcing import ExactIdentifier, InventoryGapV1, NonnegativeInt, Pa
 _CUT_TAPE_NAMES = frozenset({"Cut Tape", "Cut Tape (CT)"})
 _SUPPORTED_LOCALE = ("US", "en", "USD")
 _MAX_CATALOG_IDENTIFIER_LENGTH = 18
+_FORBIDDEN_IDENTIFIER_CHARACTERS = frozenset("/\\?#%")
 
 
 @dataclass(frozen=True)
@@ -54,6 +55,8 @@ def parse_digikey_product_url(url: str | None) -> DigikeyCatalogIdentity:
         port = parsed.port
     except ValueError:
         return DigikeyCatalogIdentity("MALFORMED")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        return DigikeyCatalogIdentity("MALFORMED")
     if (
         parsed.scheme != "https"
         or host not in ("www.digikey.com", "digikey.com")
@@ -65,11 +68,28 @@ def parse_digikey_product_url(url: str | None) -> DigikeyCatalogIdentity:
     raw_path = parsed.path
     if not raw_path.startswith("/") or "//" in raw_path or parsed.query or parsed.fragment:
         return DigikeyCatalogIdentity("MALFORMED")
+    if "%" in raw_path:
+        # reject malformed percent encoding
+        i = 0
+        while i < len(raw_path):
+            if raw_path[i] == "%":
+                if i + 2 >= len(raw_path):
+                    return DigikeyCatalogIdentity("MALFORMED")
+                if not all(c in "0123456789ABCDEFabcdef" for c in raw_path[i + 1 : i + 3]):
+                    return DigikeyCatalogIdentity("MALFORMED")
+                i += 3
+                continue
+            i += 1
     raw_segments = raw_path.split("/")
     if not raw_segments or raw_segments[0] != "":
         return DigikeyCatalogIdentity("MALFORMED")
     segments = raw_segments[1:]
-    if not segments or any(segment == "" for segment in segments):
+    if len(segments) != 6 or any(segment == "" for segment in segments):
+        return DigikeyCatalogIdentity("MALFORMED")
+    if segments[0] != "product-detail":
+        return DigikeyCatalogIdentity("MALFORMED")
+    locale = segments[1]
+    if not re.fullmatch(r"[a-z]{2}", locale):
         return DigikeyCatalogIdentity("MALFORMED")
     for segment in segments:
         if segment in (".", ".."):
@@ -79,8 +99,9 @@ def parse_digikey_product_url(url: str | None) -> DigikeyCatalogIdentity:
             return DigikeyCatalogIdentity("MALFORMED")
         if "\\" in segment:
             return DigikeyCatalogIdentity("MALFORMED")
-    if len(segments) < 6 or segments[0] != "product-detail":
-        return DigikeyCatalogIdentity("MALFORMED")
+        # reject raw control chars in segment too (already checked full url)
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in segment):
+            return DigikeyCatalogIdentity("MALFORMED")
     catalog = segments[-1]
     if (
         len(catalog) > _MAX_CATALOG_IDENTIFIER_LENGTH
@@ -94,23 +115,6 @@ def parse_digikey_product_url(url: str | None) -> DigikeyCatalogIdentity:
     if item_id <= 0:
         return DigikeyCatalogIdentity("MALFORMED")
     return DigikeyCatalogIdentity("VALID", item_id)
-
-
-MAX_PROVIDER_INT32 = 2_147_483_647
-
-
-def _reject_bool_int(value: object) -> object:
-    if isinstance(value, bool):
-        raise ValueError("boolean is not a valid integer field")
-    return value
-
-
-ProviderInt32 = Annotated[
-    int, BeforeValidator(_reject_bool_int), Field(ge=0, le=MAX_PROVIDER_INT32)
-]
-PositiveProviderInt32 = Annotated[
-    int, BeforeValidator(_reject_bool_int), Field(gt=0, le=MAX_PROVIDER_INT32)
-]
 
 
 class DigikeyWireModel(BaseModel):
@@ -138,6 +142,21 @@ def _decimal_from_exact_int(value: object) -> object:
 
 ExactDecimal = Annotated[Decimal, BeforeValidator(_decimal_from_exact_int)]
 NonnegativeDecimal = Annotated[ExactDecimal, Field(ge=0)]
+MAX_PROVIDER_INT32 = 2_147_483_647
+
+
+def _reject_bool_int(value: object) -> object:
+    if isinstance(value, bool):
+        raise ValueError("boolean is not a valid integer field")
+    return value
+
+
+ProviderInt32 = Annotated[
+    int, BeforeValidator(_reject_bool_int), Field(ge=0, le=MAX_PROVIDER_INT32)
+]
+PositiveProviderInt32 = Annotated[
+    int, BeforeValidator(_reject_bool_int), Field(gt=0, le=MAX_PROVIDER_INT32)
+]
 
 
 class DigikeyManufacturerV1(DigikeyWireModel):
@@ -299,6 +318,10 @@ def _require_credential(value: SecretStr, *, header_value: bool) -> SecretStr:
     raw = value.get_secret_value()
     if not raw or raw != raw.strip():
         raise ValueError("credential must be nonempty without surrounding whitespace")
+    try:
+        raw.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("credential must be UTF-8 encodable")
     for character in raw:
         code = ord(character)
         if code < 0x20 or code == 0x7F:
@@ -369,7 +392,9 @@ def load_keychain_settings(
     values are returned only inside the settings object; they are never
     printed or persisted elsewhere.
     """
-    if not allow_keychain_access:
+    if not isinstance(allow_keychain_access, bool):
+        raise TypeError("allow_keychain_access must be an explicit bool")
+    if allow_keychain_access is not True:
         raise DigikeyCredentialError("explicit Keychain access opt-in is required")
     execute = runner if runner is not None else subprocess.run
     values: dict[str, str] = {}
@@ -516,27 +541,49 @@ def _reject_duplicate_pairs(pairs: list[tuple[str, object]]) -> dict[str, object
     return result
 
 
-def _json_decimal(value: object, info: Any) -> object:
-    if isinstance(value, str):
-        ctx = info.context or {}
-        if not ctx.get("_json_mode"):
-            return value
-        if not re.fullmatch(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)", value):
-            raise ValueError("decimal string must be a plain finite decimal")
-        decimal = Decimal(value)
-        if not decimal.is_finite():
-            raise ValueError("decimal must be finite")
-        return decimal
-    return value
+_MAX_NUMERIC_MANTISSA_DIGITS = 128
+_MAX_NUMERIC_EXPONENT_ABS = 128
 
 
-JsonDecimal = Annotated[Decimal, BeforeValidator(_json_decimal)]
+def _parse_canonical_decimal_string(value: str) -> Decimal:
+    match = re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", value)
+    if not match:
+        raise ValueError("decimal string must be a canonical finite decimal")
+    mantissa = re.split(r"[eE]", value, maxsplit=1)[0]
+    mantissa_digits = sum(1 for ch in mantissa if ch.isdigit())
+    if mantissa_digits > _MAX_NUMERIC_MANTISSA_DIGITS:
+        raise ValueError("numeric mantissa too large")
+    exponent_match = re.search(r"[eE]([+-]?\d+)$", value)
+    if exponent_match is not None and abs(int(exponent_match.group(1))) > _MAX_NUMERIC_EXPONENT_ABS:
+        raise ValueError("numeric exponent too large")
+    decimal = Decimal(value)
+    if not decimal.is_finite():
+        raise ValueError("decimal must be finite")
+    return decimal
+
+
+def _coerce_price_tier_money(data: object) -> None:
+    if not isinstance(data, dict):
+        return
+    for key in ("unit_price", "total_price"):
+        value = data.get(key)
+        if isinstance(value, str):
+            data[key] = _parse_canonical_decimal_string(value)
+
+
+def _coerce_observation_money(data: object) -> None:
+    if not isinstance(data, dict):
+        return
+    pricing = data.get("standard_pricing")
+    if isinstance(pricing, list):
+        for tier in pricing:
+            _coerce_price_tier_money(tier)
 
 
 class DigikeyPriceTierV1(StrictStateModel):
     break_quantity: Annotated[int, Field(gt=0)]
-    unit_price: Annotated[JsonDecimal, Field(ge=0)]
-    total_price: Annotated[JsonDecimal, Field(ge=0)] | None = None
+    unit_price: Annotated[Decimal, Field(ge=0)]
+    total_price: Annotated[Decimal, Field(ge=0)] | None = None
 
     @classmethod
     def model_validate_json(
@@ -548,13 +595,9 @@ class DigikeyPriceTierV1(StrictStateModel):
         **kwargs: Any,
     ) -> "DigikeyPriceTierV1":
         raw = json_data.decode("utf-8") if isinstance(json_data, (bytes, bytearray)) else json_data
-        try:
-            json.loads(raw, object_pairs_hook=_reject_duplicate_pairs)
-        except ValueError:
-            raise
-        ctx = dict(context) if context else {}
-        ctx.setdefault("_json_mode", True)
-        return super().model_validate_json(json_data, strict=strict, context=ctx, **kwargs)
+        data = json.loads(raw, object_pairs_hook=_reject_duplicate_pairs)
+        _coerce_price_tier_money(data)
+        return cls.model_validate(data, strict=strict, context=context)
 
 
 class DigikeyQuotaEvidenceV1(StrictStateModel):
@@ -591,21 +634,47 @@ class DigikeyDiagnosticV1(StrictStateModel):
 _MATCH_INCOMPATIBLE_REASONS = frozenset(
     {
         "APPLIED_FILTER_CONFLICT",
-        "CATALOG_IDENTITY_MISMATCH",
         "CATALOG_IDENTITY_MALFORMED",
+        "CATALOG_IDENTITY_MISMATCH",
+        "CATALOG_IDENTITY_UNKNOWN",
+        "COVERAGE_LIMITED",
+        "COVERAGE_UNKNOWN",
+        "CURRENT_SKU_MISSING",
         "DETAILS_MANUFACTURER_MISMATCH",
         "DETAILS_MPN_MISMATCH",
+        "DETAILS_NOT_FOUND",
         "DETAILS_PACKAGE_DISAGREEMENT",
         "DETAILS_SKU_AMBIGUOUS",
+        "EMPTY_SEARCH",
+        "FORBIDDEN",
+        "INVALID_IDENTIFIER",
         "INVALID_RESPONSE",
+        "INVALID_SKU",
         "LIFECYCLE_CONFLICT",
+        "LIVE_ACCESS_NOT_ENABLED",
+        "LOCALE_MISMATCH",
+        "LOCALE_UNKNOWN",
         "MANUFACTURER_MISMATCH",
+        "MANUFACTURER_MISSING",
         "MPN_MISMATCH",
+        "MPN_MISSING",
         "MULTIPLE_ELIGIBLE_VARIATIONS",
+        "NO_ELIGIBLE_VARIATION",
+        "NOT_FOUND",
         "PACKAGING_MISMATCH",
+        "PACKAGING_MISSING",
+        "QUOTA_EXHAUSTED",
+        "RATE_LIMITED",
+        "REDIRECT_REJECTED",
         "REQUIRED_SKU_MISMATCH",
+        "REQUEST_BUDGET_EXCEEDED",
+        "RESPONSE_TOO_LARGE",
         "SKU_DISAGREEMENT",
+        "TIMEOUT",
+        "TRANSPORT_UNAVAILABLE",
+        "UNAUTHORIZED",
         "UNEXPECTED_HTTP_STATUS",
+        "UNSAFE_WIRE_LOGGING",
     }
 )
 
@@ -633,11 +702,42 @@ _SELECTED_FACT_FIELDS = (
     "observed_manufacturer",
     "observed_mpn",
     "available_quantity",
+    "standard_package_quantity",
     "minimum_order_quantity",
     "max_distribution_quantity",
     "product_url",
     "catalog_item_id",
 )
+
+_FAILURE_REASON_REQUIRED: dict[str, set[str]] = {
+    "UNAUTHORIZED": {"UNAUTHORIZED"},
+    "FORBIDDEN": {"FORBIDDEN"},
+    "NOT_FOUND": {"NOT_FOUND", "DETAILS_NOT_FOUND"},
+    "RATE_LIMITED": {"RATE_LIMITED"},
+    "TIMEOUT": {"TIMEOUT"},
+    "UNAVAILABLE": {"TRANSPORT_UNAVAILABLE", "LIVE_ACCESS_NOT_ENABLED", "UNSAFE_WIRE_LOGGING"},
+    "INVALID_RESPONSE": {"INVALID_RESPONSE"},
+    "UNEXPECTED_STATUS": {"UNEXPECTED_HTTP_STATUS"},
+    "REDIRECT_REJECTED": {"REDIRECT_REJECTED"},
+    "RESPONSE_TOO_LARGE": {"RESPONSE_TOO_LARGE"},
+    "QUOTA_EXHAUSTED": {"QUOTA_EXHAUSTED"},
+}
+
+
+def _is_valid_product_number(value: str) -> bool:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    if not value or value != value.strip() or len(value) > 200:
+        return False
+    if value in (".", ".."):
+        return False
+    if _FORBIDDEN_IDENTIFIER_CHARACTERS & set(value):
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        return False
+    return True
 
 
 class DigikeyObservationV1(StrictStateModel):
@@ -721,13 +821,9 @@ class DigikeyObservationV1(StrictStateModel):
         **kwargs: Any,
     ) -> "DigikeyObservationV1":
         raw = json_data.decode("utf-8") if isinstance(json_data, (bytes, bytearray)) else json_data
-        try:
-            json.loads(raw, object_pairs_hook=_reject_duplicate_pairs)
-        except ValueError:
-            raise
-        ctx = dict(context) if context else {}
-        ctx.setdefault("_json_mode", True)
-        return super().model_validate_json(json_data, strict=strict, context=ctx, **kwargs)
+        data = json.loads(raw, object_pairs_hook=_reject_duplicate_pairs)
+        _coerce_observation_money(data)
+        return cls.model_validate(data, strict=strict, context=context)
 
     @field_validator("live_procurement_qualified", mode="before")
     @classmethod
@@ -762,17 +858,25 @@ class DigikeyObservationV1(StrictStateModel):
         if self.historical_alias_evidence == "OBSERVED" and self.historical_sku_hint is None:
             raise ValueError("observed historical alias requires a historical SKU hint")
 
-        if self.transport_mode == "OFFLINE" and (self.endpoint_provenance or self.quota_evidence):
-            raise ValueError("offline observations must not claim endpoint attempts")
+        if self.transport_mode == "OFFLINE":
+            if self.endpoint_provenance or self.quota_evidence:
+                raise ValueError("offline observations must not claim endpoint attempts")
+            if self.http_status is not None or self.retry_after_seconds is not None:
+                raise ValueError("offline observations must not carry HTTP status")
 
+        if len(self.endpoint_provenance) != len(set(self.endpoint_provenance)):
+            raise ValueError("endpoint provenance must be unique")
         provenance_set = set(self.endpoint_provenance)
-        if len(self.endpoint_provenance) != len(provenance_set):
-            # retries may produce multiple quota observations but endpoint provenance is a list of attempts;
-            # do not require uniqueness beyond being valid. Duplicates are suspicious though.
-            pass
         for endpoint in self.endpoint_provenance:
             if endpoint not in {"OAUTH2_TOKEN", "PRODUCT_PRICING", "PRODUCT_DETAILS"}:
                 raise ValueError("invalid endpoint provenance")
+        if "PRODUCT_DETAILS" in provenance_set and "PRODUCT_PRICING" not in provenance_set:
+            raise ValueError("details provenance requires pricing provenance")
+        if "PRODUCT_DETAILS" in provenance_set and "PRODUCT_PRICING" in provenance_set:
+            if self.endpoint_provenance.index("PRODUCT_PRICING") > self.endpoint_provenance.index(
+                "PRODUCT_DETAILS"
+            ):
+                raise ValueError("pricing must precede details in provenance")
         for evidence in self.quota_evidence:
             if evidence.operation not in provenance_set:
                 raise ValueError("quota evidence must reference an attempted endpoint")
@@ -783,15 +887,15 @@ class DigikeyObservationV1(StrictStateModel):
             "PRICING_LOCALE_UNUSABLE",
         }.intersection(self.coverage_limitations):
             raise ValueError("complete coverage contradicts coverage limitations")
-        if self.coverage == "LIMITED" and not {"PRICING_TRUNCATED", "NO_PAGINATION"}.intersection(
-            self.coverage_limitations
-        ):
-            # limited coverage should be explained; allow NO_PAGINATION+truncation cases
-            pass
 
-        if self._filters_conflict():
-            if self.outcome == "MATCHED":
-                raise ValueError("MATCHED cannot carry conflicting applied filters")
+        if self.selected_current_sku is not None and not _is_valid_product_number(
+            self.selected_current_sku
+        ):
+            raise ValueError("selected_current_sku must be a valid current SKU")
+        if self.details_requested_sku is not None and not _is_valid_product_number(
+            self.details_requested_sku
+        ):
+            raise ValueError("details_requested_sku must be a valid current SKU")
 
         if self.catalog_identity == "CONFIRMED":
             if self.product_url is not None and self.catalog_item_id is not None:
@@ -800,26 +904,24 @@ class DigikeyObservationV1(StrictStateModel):
                     raise ValueError("confirmed catalog identity must match product URL")
             elif self.outcome == "MATCHED":
                 raise ValueError("confirmed catalog identity requires URL and item id")
-        if (
-            self.catalog_identity in {"MALFORMED", "MISMATCH", "UNKNOWN"}
-            and self.outcome == "MATCHED"
-        ):
-            raise ValueError("MATCHED requires confirmed catalog identity")
 
         if self.outcome == "MATCHED":
             self._require_matched_evidence()
         elif self.outcome in _NEGATIVE_OUTCOMES:
             self._require_negative_evidence()
         elif self.outcome in _FAILURE_OUTCOMES:
-            if not self.reasons:
-                raise ValueError("failure outcomes require reasons")
+            allowed = _FAILURE_REASON_REQUIRED.get(self.outcome, set())
+            if not allowed.intersection(self.reasons):
+                raise ValueError("failure outcomes require the applicable failure reason")
         elif self.outcome == "CONFLICT":
             if not self.reasons:
                 raise ValueError("conflict outcomes require reasons")
-        elif self.outcome == "HOLD":
-            if not self.reasons and self.coverage == "COMPLETE":
-                # hold may still be used, but generally has reasons; do not overconstrain
-                pass
+            if (
+                self.catalog_identity == "CONFIRMED"
+                and self.selected_current_sku is not None
+                and self.details_requested_sku == self.selected_current_sku
+            ):
+                raise ValueError("conflict cannot retain a confirmed selected claim")
         return self
 
     def _filters_conflict(self) -> bool:
@@ -830,6 +932,17 @@ class DigikeyObservationV1(StrictStateModel):
         )
         return any(
             requested is not None and applied is not None and requested != applied
+            for requested, applied in pairs
+        )
+
+    def _filters_known_and_matching(self) -> bool:
+        pairs = (
+            (self.requested_filters.is_in_stock, self.applied_filters.is_in_stock),
+            (self.requested_filters.exclude_marketplace, self.applied_filters.exclude_marketplace),
+            (self.requested_filters.exclude_tariff, self.applied_filters.exclude_tariff),
+        )
+        return all(
+            requested is not None and applied is not None and requested == applied
             for requested, applied in pairs
         )
 
@@ -928,20 +1041,27 @@ class DigikeyObservationV1(StrictStateModel):
             raise ValueError("negative outcomes cannot carry selected variant facts")
         if self.standard_pricing or self.available_quantity is not None:
             raise ValueError("negative outcomes cannot carry selected pricing or quantity evidence")
+        if self.minimum_order_quantity is not None or self.max_distribution_quantity is not None:
+            raise ValueError("negative outcomes cannot carry selected quantity facts")
+        if self.standard_package_quantity is not None:
+            raise ValueError("negative outcomes cannot carry selected package facts")
         if self.catalog_identity == "CONFIRMED" or self.catalog_item_id is not None:
             raise ValueError("negative outcomes cannot carry confirmed catalog identity")
-        if self.outcome in _NEGATIVE_OUTCOMES:
-            if self.coverage != "COMPLETE":
-                raise ValueError("definitive negative outcomes require complete coverage")
-            if self._filters_conflict() or {
-                "APPLIED_FILTER_UNKNOWN",
-                "TARIFF_FILTER_UNKNOWN",
-            }.intersection(self.reasons):
-                # unknown/conflicting filters mean not exhaustive
-                raise ValueError("definitive negative outcomes require known matching filters")
-            if {
-                "APPLIED_FILTER_CONFLICT",
-                "APPLIED_FILTER_UNKNOWN",
-                "TARIFF_FILTER_UNKNOWN",
-            }.intersection(set(self.reasons)):
-                raise ValueError("definitive negative outcomes require known matching filters")
+        if self.coverage != "COMPLETE":
+            raise ValueError("definitive negative outcomes require complete coverage")
+        if "PRODUCT_PRICING" not in self.endpoint_provenance:
+            raise ValueError("definitive negative outcomes require pricing provenance")
+        if not self._filters_known_and_matching() or self._filters_conflict():
+            raise ValueError("definitive negative outcomes require known matching filters")
+        if {
+            "APPLIED_FILTER_CONFLICT",
+            "APPLIED_FILTER_UNKNOWN",
+            "TARIFF_FILTER_UNKNOWN",
+            "LOCALE_MISMATCH",
+            "LOCALE_UNKNOWN",
+            "COVERAGE_LIMITED",
+            "COVERAGE_UNKNOWN",
+        }.intersection(set(self.reasons)):
+            raise ValueError("definitive negative outcomes require known matching filters")
+        if (self.region, self.language, self.currency) != _SUPPORTED_LOCALE:
+            raise ValueError("definitive negative outcomes require supported locale")

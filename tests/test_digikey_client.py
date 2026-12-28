@@ -924,3 +924,59 @@ def test_r2d_delayed_token_rejects_when_no_safe_lifetime_remains() -> None:
         fetch_pricing(client)
     assert harness.count("/pricing") == 0
     assert harness.count("/v1/oauth2/token") == 1
+
+
+# --------------------------------------------------------------------------- R3 regression contracts
+
+
+def test_r3a_live_must_be_explicit_bool() -> None:
+    with pytest.raises(TypeError):
+        DigikeyClient(settings(), live="false")  # type: ignore[arg-type]
+
+
+def test_r3a_keychain_access_must_be_explicit_bool() -> None:
+    calls: list[tuple[tuple[str, ...], dict[str, object]]] = []
+
+    def runner(command: tuple[str, ...], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append((command, kwargs))
+        return completed("unexpected\n")
+
+    with pytest.raises(TypeError):
+        load_keychain_settings(allow_keychain_access="false", runner=runner)  # type: ignore[arg-type]
+    assert calls == []
+
+
+def test_r3b_unpaired_surrogate_credential_rejected_safely() -> None:
+    marker = "SYNTHETIC-REVIEW-MARKER"
+    with pytest.raises(DigikeyCredentialError) as caught:
+        DigikeySettings(
+            client_id="synthetic-id",
+            client_secret=marker + "\ud800",
+            account_id="synthetic-account",
+        )
+    assert marker not in str(caught.value)
+
+
+class _CloseFailure(httpx2.SyncByteStream):
+    def __iter__(self):
+        yield b""
+
+    def close(self) -> None:
+        raise httpx2.ReadError("synthetic close failure")
+
+
+def test_r3g_429_latches_even_if_close_fails() -> None:
+    harness = Harness(pricing=lambda: httpx2.Response(429, stream=_CloseFailure()))
+    client = make_client(harness)
+    with pytest.raises(DigikeyRateLimited):
+        fetch_pricing(client)
+    before = len(harness.requests)
+    with pytest.raises(DigikeyQuotaExhausted):
+        fetch_pricing(client)
+    assert len(harness.requests) == before
+
+
+def test_r3k_budget_new_counters_zero_only() -> None:
+    for counter in ("product_requests", "product_retries", "oauth_requests"):
+        with pytest.raises((TypeError, ValueError)):
+            RequestBudget(**{counter: 1})

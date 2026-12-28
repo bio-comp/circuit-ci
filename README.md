@@ -58,13 +58,15 @@ cut-tape evidence is supported. It is deliberately separate from the offline
 `SYNTHETIC_DIRECT`, and always states `live_procurement_qualified = false` and
 `physical_fit = UNVERIFIED`.
 
-Live access is an explicit constructor opt-in; ordinary construction performs
-no network access, and tests inject `httpx2.MockTransport` and are labeled
-`MOCK`. Credentials come from `CCI_DIGIKEY_*` settings (no implicit `.env`) or an
+Live access is an explicit Boolean constructor opt-in; ordinary construction
+performs no network access, and tests inject `httpx2.MockTransport` and are
+labeled `MOCK`. Credentials come from `CCI_DIGIKEY_*` settings (no implicit `.env`) or an
 explicitly invoked macOS Keychain loader that is never consulted on import, and
 every credential is held as a secret value. Requests are refused while
 wire-level HTTP logging is enabled, and observed quota exhaustion is latched
-for the client's lifetime; only documented numeric quota fields are preserved.
+for the client's lifetime (including 429 close-failure cases); only documented
+numeric quota fields are preserved and received response status is retained in
+normalized failure observations.
 Returned applied filters are preserved separately from requested ones: omitted
 false-valued filters stay unknown, and an unavailable tariff filter is never
 presented as a qualified exclusion. A historical SKU found in `OtherNames` is

@@ -34,7 +34,9 @@ from circuit_ci.providers.digikey.client import DigikeyClient
 from circuit_ci.providers.digikey.models import (
     DigikeyGapRequestV1,
     DigikeyObservationV1,
+    DigikeyPriceTierV1,
     DigikeySettings,
+    parse_digikey_product_url,
 )
 
 MANUFACTURER = "Fixture Manufacturer"
@@ -1073,3 +1075,201 @@ def test_r2j_observation_json_roundtrip_preserves_decimal() -> None:
     restored = DigikeyObservationV1.model_validate_json(encoded)
     assert restored == observation
     assert restored.standard_pricing[0].unit_price == Decimal("0.0123")
+
+
+# --------------------------------------------------------------------------- R3 regression contracts
+
+
+def test_r3c_cross_endpoint_manufacturer_id_conflict() -> None:
+    details = details_payload()
+    only_details_product(details)["Manufacturer"] = {"Id": 99, "Name": MANUFACTURER}
+    observation = run(make_request(), Supplier(details=details))
+    assert observation.outcome != "MATCHED"
+
+
+def test_r3e_missing_identity_not_exhaustive_blank_manufacturer() -> None:
+    pricing = pricing_payload(
+        products=[pricing_product(Manufacturer={"Name": " "})], products_count=1
+    )
+    observation = run(make_request(), Supplier(pricing=pricing))
+    assert observation.outcome == "HOLD"
+
+
+def test_r3e_absent_variation_collection_not_exhaustive() -> None:
+    wrong_variation = pricing_variation(
+        DigiKeyProductNumber=OTHER_SKU, PackageType={"Id": 3, "Name": "Tape & Reel (TR)"}
+    )
+    products = [
+        pricing_product(ProductVariations=None),
+        pricing_product(ProductVariations=[wrong_variation]),
+    ]
+    observation = run(
+        make_request(),
+        Supplier(pricing=pricing_payload(products=products, products_count=len(products))),
+    )
+    assert observation.outcome == "HOLD"
+
+
+def test_r3h_malformed_product_detail_path_rejected() -> None:
+    for url in [
+        "https://www.digikey.com/product-detail/not-a-locale/fixture-parts/FIXTURE-MPN-1/111-ND/1234567",
+        "https://www.digikey.com/product-detail/en/fixture-parts/FIXTURE-MPN-1/111-ND/extra/1234567",
+    ]:
+        assert parse_digikey_product_url(url).kind == "MALFORMED"
+
+
+def test_r3f_observation_decimal_roundtrip_canonical() -> None:
+    observation = matched_observation()
+    payload = observation.model_dump()
+    payload["standard_pricing"][0]["unit_price"] = Decimal("1E-8")
+    payload["standard_pricing"][0]["total_price"] = Decimal("1.0E-7")
+    rebuilt = DigikeyObservationV1.model_validate(payload)
+    restored = DigikeyObservationV1.model_validate_json(rebuilt.model_dump_json())
+    assert restored == rebuilt
+    assert restored.standard_pricing[0].unit_price.as_tuple() == Decimal("1E-8").as_tuple()
+
+
+def test_r3f_python_mapping_cannot_enable_json_coercion() -> None:
+    with pytest.raises(ValidationError):
+        DigikeyPriceTierV1.model_validate(
+            {"break_quantity": 1, "unit_price": "0.0123"}, context={"_json_mode": True}
+        )
+
+
+def test_r3j_padded_active_status_conflict_held() -> None:
+    pricing = pricing_payload()
+    only_pricing_product(pricing)["IsEndOfLife"] = True
+    details = details_payload()
+    only_details_product(details)["ProductStatus"] = {"Id": 0, "Status": " Active "}
+    observation = run(make_request(), Supplier(pricing=pricing, details=details))
+    assert observation.outcome == "HOLD"
+    assert "LIFECYCLE_CONFLICT" in observation.reasons
+
+
+def test_r3j_unusable_provider_text_typed_invalid_response() -> None:
+    details = details_payload()
+    only_details_variation(details)["Supplier"] = {"Name": "\ud800"}
+    observation = run(make_request(), Supplier(details=details))
+    assert observation.outcome == "INVALID_RESPONSE"
+
+
+def test_r3i_adapter_retains_received_status_for_invalid_json() -> None:
+    response = httpx2.Response(200, text="{", headers={"X-RateLimit-Remaining": "3"})
+    observation = run(make_request(), Supplier(pricing=response))
+    assert observation.outcome == "INVALID_RESPONSE"
+    assert observation.http_status == 200
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "UNAUTHORIZED",
+        "RATE_LIMITED",
+        "TIMEOUT",
+        "EMPTY_SEARCH",
+        "CURRENT_SKU_MISSING",
+        "CATALOG_IDENTITY_UNKNOWN",
+        "DETAILS_NOT_FOUND",
+        "COVERAGE_LIMITED",
+    ],
+)
+def test_r3d_match_rejects_fatal_or_contradictory_reason(reason: str) -> None:
+    payload = matched_observation().model_dump()
+    payload["reasons"].append(reason)
+    with pytest.raises(ValidationError):
+        DigikeyObservationV1.model_validate(payload)
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "reordered_provenance",
+        "duplicate_provenance",
+        "invalid_current_sku",
+        "unknown_filters_no_reasons",
+        "wrong_locale_negative",
+        "no_pricing_provenance",
+        "unrelated_failure_reason",
+        "not_needed_selected_package",
+        "negative_selected_moq",
+        "offline_status",
+        "procurement_evidence_on_conflict",
+    ],
+)
+def test_r3d_observation_ingress_semantics(mutation: str) -> None:
+    payload = matched_observation().model_dump()
+    if mutation == "reordered_provenance":
+        payload["endpoint_provenance"] = ["PRODUCT_DETAILS", "PRODUCT_PRICING", "OAUTH2_TOKEN"]
+    elif mutation == "duplicate_provenance":
+        payload["endpoint_provenance"].append("PRODUCT_DETAILS")
+    elif mutation == "invalid_current_sku":
+        payload.update(selected_current_sku="../x", details_requested_sku="../x")
+    elif mutation in {
+        "unknown_filters_no_reasons",
+        "wrong_locale_negative",
+        "no_pricing_provenance",
+        "negative_selected_moq",
+    }:
+        payload = run(
+            make_request(), Supplier(pricing=pricing_payload(products=[], products_count=0))
+        ).model_dump()
+        if mutation == "unknown_filters_no_reasons":
+            payload["applied_filters"] = {
+                "is_in_stock": None,
+                "exclude_marketplace": None,
+                "exclude_tariff": None,
+            }
+        elif mutation == "wrong_locale_negative":
+            payload["region"] = "CA"
+        elif mutation == "no_pricing_provenance":
+            payload["endpoint_provenance"] = []
+            payload["quota_evidence"] = []
+        else:
+            payload["minimum_order_quantity"] = 1
+    elif mutation == "unrelated_failure_reason":
+        payload["outcome"] = "UNAUTHORIZED"
+        payload["reasons"] = ["UNKNOWN_PRICE"]
+    elif mutation == "not_needed_selected_package":
+        payload = {
+            k: payload[k]
+            for k in (
+                "requirement_id",
+                "manufacturer",
+                "mpn",
+                "requested_packaging",
+                "observed_at",
+                "transport_mode",
+            )
+        }
+        payload.update(outcome="NOT_NEEDED", uncovered_qty=0, standard_package_quantity=100)
+    elif mutation == "offline_status":
+        payload = {
+            k: payload[k]
+            for k in ("requirement_id", "manufacturer", "mpn", "requested_packaging", "observed_at")
+        }
+        payload.update(outcome="HOLD", uncovered_qty=1, transport_mode="OFFLINE", http_status=200)
+    else:
+        payload["outcome"] = "CONFLICT"
+        payload["reasons"] = ["DETAILS_MANUFACTURER_MISMATCH"]
+    with pytest.raises(ValidationError):
+        DigikeyObservationV1.model_validate(payload)
+
+
+@pytest.mark.parametrize(
+    "mutation", ["fatal_reason", "unknown_negative_filter", "provenance_order"]
+)
+def test_r3d_json_ingress_semantics(mutation: str) -> None:
+    if mutation == "unknown_negative_filter":
+        observation = run(
+            make_request(), Supplier(pricing=pricing_payload(products=[], products_count=0))
+        )
+        payload = json.loads(observation.model_dump_json())
+        payload["applied_filters"]["exclude_tariff"] = None
+    else:
+        payload = json.loads(matched_observation().model_dump_json())
+        if mutation == "fatal_reason":
+            payload["reasons"].append("RATE_LIMITED")
+        else:
+            payload["endpoint_provenance"].reverse()
+    with pytest.raises(ValidationError):
+        DigikeyObservationV1.model_validate_json(json.dumps(payload))

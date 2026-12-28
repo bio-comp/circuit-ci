@@ -443,47 +443,61 @@ bodies over 2 MiB. It rejects malformed identifiers, redirects and any attempt
 to use another destination; an identifier is one URL-encoded path segment on
 the fixed origin.
 
-Live access requires an explicit `DigikeyClient(..., live=True)` opt-in;
-default construction performs no network access. Tests inject
+Live access requires an explicit Boolean `DigikeyClient(..., live=True)`
+opt-in; default construction performs no network access and non-Boolean
+authorization values are rejected before the protected operation. Tests inject
 `httpx2.MockTransport`, and every observation records its transport mode so a
 mock result is never labeled authenticated production evidence.
 `DigikeySettings` reads only `CCI_DIGIKEY_*` variables and does not load
 `.env` files; its client ID, client secret and account ID are all secret values
 with hidden validation inputs, and invalid configuration is reported as a
-fixed, sanitized error. `load_keychain_settings()` consults the macOS Keychain
-only when explicitly opted in, never on import, and is tested exclusively
-against synthetic subprocess results. Credentials, tokens and raw payloads are
-kept out of representations, diagnostics and public error messages. Bearer
-tokens are validated as printable ASCII without whitespace before use, and
-requests fail closed with a typed `UNSAFE_WIRE_LOGGING` outcome while
-`httpx2` INFO or `httpcore2` DEBUG wire logging is enabled.
+fixed, sanitized error. `load_keychain_settings()` requires an explicit Boolean
+opt-in, consults the macOS Keychain only when opted in, never on import, and is
+tested exclusively against synthetic subprocess results. Credentials, tokens and
+raw payloads are kept out of representations, diagnostics and public error
+messages. Credential text is validated for the intended transport
+representation (ASCII where header use requires it, UTF-8 encodability for
+secrets) and expected request-construction encoding failures are translated to
+sanitized typed errors without retaining sensitive exceptions. Bearer tokens are
+validated as printable ASCII without whitespace before use, and requests fail
+closed with a typed `UNSAFE_WIRE_LOGGING` outcome while `httpx2` INFO or
+`httpcore2` DEBUG wire logging is enabled.
 
 One requirement permits two product GETs, one additional retry after a 401
 token refresh and two OAuth requests; the maximums are fixed and not
-caller-configurable. Quota is latched on the client: a fresh request budget
-cannot bypass observed exhaustion, a 401 carrying zero remaining quota does not
-trigger a refresh, and a 429 stops later requests without sleeping or retrying.
-Only the documented numeric quota fields (`X-RateLimit-*`, `X-BurstLimit-*`,
-`Retry-After`) are preserved, bounded to 2,147,483,647; malformed,
-out-of-range or conflicting values are unknown. HTTP 429 is reported with any
-valid numeric `Retry-After` preserved and is never slept on or retried.
+caller-configurable, and a new request budget starts with all counters at zero.
+Quota is latched on the client as soon as response status/headers are observed:
+a fresh request budget cannot bypass observed exhaustion, a 401 carrying zero
+remaining quota does not trigger a refresh, and a 429 latches even when a later
+stream-close error occurs. Latching does not undo or bypass the response
+decision already received. Only the documented numeric quota fields
+(`X-RateLimit-*`, `X-BurstLimit-*`, `Retry-After`) are preserved, bounded to
+2,147,483,647; malformed, out-of-range or conflicting values are unknown. HTTP
+429 is reported with any valid numeric `Retry-After` preserved and is never
+slept on or retried.
 
 Pricing coverage follows a fixed decision table: an absent product count is
 unknown, a count larger than the returned page is limited, and a count smaller
 than the page (or a page larger than the fixed limit of 10) is an invalid
 response that stops before ProductDetails. No pagination is performed. An
 empty result with unknown coverage is not exhaustive absence, and an empty
-result never establishes zero stock.
+result never establishes zero stock. A complete empty search with known
+matching filters is `NO_MATCH`; missing, blank or unusable identity evidence
+that could belong to the requested part yields `HOLD`, not an exhaustive
+negative.
 
-Catalog identity is extracted only from validated HTTPS DigiKey product URLs
-with no user information, no nonstandard port, a documented product-detail path
-and a positive ASCII-decimal catalog ID. Missing, malformed and contradictory
-identity stay distinct. Returned distributor SKUs are validated before use.
-Lifecycle evidence from both endpoints is preserved separately, and an
-`Active` status combined with an explicit discontinued or end-of-life
-indication is a typed conflict held for review. Price-break quantities must be
-unique on both endpoints, while the two endpoints' prices are not required to
-agree.
+Catalog identity is extracted only from validated HTTPS DigiKey product-detail
+URLs with supported locale/path structure, no user information, no explicit
+port, no raw control characters, well-formed percent encoding, and a positive
+ASCII-decimal catalog ID. Missing, malformed and contradictory identity stay
+distinct. Returned distributor SKUs are validated before use. Lifecycle
+evidence from both endpoints is preserved separately, and an active status
+combined with an explicit discontinued or end-of-life indication (including
+padded status text normalized consistently) is a typed conflict held for
+review. Cross-endpoint manufacturer/package IDs are compared when both provide
+them; explicit ID contradictions conflict even when names match. Price-break
+quantities must be unique on both endpoints, while the two endpoints' prices are
+not required to agree.
 
 Operational diagnostics record every attempted request exactly once: an initial
 401 remains visible after a successful retry, `SUCCESS` is emitted only after
@@ -510,12 +524,18 @@ conflict rather than a fallback.
 The observation preserves package-specific quantity, MOQ, maximum distribution
 quantity, standard price tiers as exact `Decimal` values, lifecycle text,
 manufacturer lead-time metadata and candidate product/datasheet URLs. Missing
-quantity, MOQ or price stays unknown rather than defaulting. It never infers an
-order increment, a committed delivery date, shipping, tax or landed cost from
-MOQ, packaging or generic lead time; those fields are explicitly unobserved. A
-datasheet URL is a candidate link, not verified document content or electrical
-compatibility. Every observation states `live_procurement_qualified = false`
-and `physical_fit = UNVERIFIED`.
+quantity, MOQ or price stays unknown rather than defaulting. Normalized
+observation monetary JSON round-trips canonical finite Decimal strings (including
+exponent forms emitted by valid Decimals) through the closed decoder without
+accepting Python-mapping string coercion or weakening wire numeric contracts.
+Observation ingress enforces outcome-specific invariants (matched/negative/
+conflict/hold/not-needed/offline/failure), unique endpoint provenance order,
+quota-to-provenance consistency, and valid SKU/catalog/locale/filter evidence.
+It never infers an order increment, a committed delivery date, shipping, tax or
+landed cost from MOQ, packaging or generic lead time; those fields are
+explicitly unobserved. A datasheet URL is a candidate link, not verified
+document content or electrical compatibility. Every observation states
+`live_procurement_qualified = false` and `physical_fit = UNVERIFIED`.
 
 Adapter tests are synthetic implementation qualification over
 `httpx2.MockTransport`. The 7B production pilot was executed separately by the
