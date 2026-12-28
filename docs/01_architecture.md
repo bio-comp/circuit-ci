@@ -528,12 +528,18 @@ quantity, MOQ or price stays unknown rather than defaulting. Normalized
 observation monetary JSON round-trips canonical finite Decimal strings (including
 exponent forms emitted by valid Decimals) through the closed decoder without
 accepting Python-mapping string coercion or weakening wire numeric contracts.
-The defensive decimal domain is closed under canonical round-trip (lexical and
-normalized exponent/mantissa bounds); unsupported relaxed JSON validation options
-are rejected.
+The defensive decimal domain is closed under canonical round-trip. Wire numbers
+retain a 128-digit mantissa and absolute lexical exponent bound of 128; normalized
+money at both Python and JSON ingress permits at most 128 coefficient digits and
+absolute stored and adjusted exponents of 256, without rounding. Unsupported
+relaxed JSON validation options are rejected.
 Observation ingress enforces outcome-specific invariants (matched/negative/
 conflict/hold/not-needed/offline/failure), unique endpoint provenance order,
 quota-to-provenance consistency, and valid SKU/catalog/locale/filter evidence.
+Offline and not-needed observations retain request-side identity and hints but
+never claim returned supplier facts, known applied filters or search coverage.
+A failed current attempt preserves the received HTTP status if present, and never
+inherits a previous successful endpoint's status when no response was received.
 It never infers an order increment, a committed delivery date, shipping, tax or
 landed cost from MOQ, packaging or generic lead time; those fields are
 explicitly unobserved. A datasheet URL is a candidate link, not verified

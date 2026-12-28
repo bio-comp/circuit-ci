@@ -980,3 +980,18 @@ def test_r3k_budget_new_counters_zero_only() -> None:
     for counter in ("product_requests", "product_retries", "oauth_requests"):
         with pytest.raises((TypeError, ValueError)):
             RequestBudget(**{counter: 1})
+
+
+def test_r4_keychain_decode_failure_is_sanitized() -> None:
+    marker = b"SYNTHETIC-PRIVATE-TEST-MARKER-\xff"
+
+    def runner(command: tuple[str, ...], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise UnicodeDecodeError(
+            "utf-8", marker, len(marker) - 1, len(marker), "invalid start byte"
+        )
+
+    with pytest.raises(DigikeyCredentialError) as caught:
+        load_keychain_settings(allow_keychain_access=True, runner=runner)
+    assert "SYNTHETIC-PRIVATE-TEST-MARKER" not in str(caught.value)
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None

@@ -35,6 +35,7 @@ from circuit_ci.providers.digikey.models import (
     DigikeyGapRequestV1,
     DigikeyObservationV1,
     DigikeyPriceTierV1,
+    DigikeyReasonCode,
     DigikeySettings,
     parse_digikey_product_url,
 )
@@ -1275,22 +1276,352 @@ def test_r3d_json_ingress_semantics(mutation: str) -> None:
         DigikeyObservationV1.model_validate_json(json.dumps(payload))
 
 
+# Classify the public reason population independently of the validator's
+# implementation. Every other reason must be rejected through both ingress paths.
+_R4_MATCH_COMPATIBLE_REASONS = {
+    "UNKNOWN_PRICE",
+    "UNKNOWN_QUANTITY",
+    "UNKNOWN_MOQ",
+    "UNKNOWN_DELIVERY",
+    "UNKNOWN_SHIPPING",
+    "UNKNOWN_LANDED_COST",
+    "UNKNOWN_ORDER_INCREMENT",
+    "ZERO_QUANTITY_AVAILABLE",
+    "APPLIED_FILTER_UNKNOWN",
+    "TARIFF_FILTER_UNKNOWN",
+}
+
+
 def test_r4a_matched_reason_code_population_is_classified() -> None:
-    from typing import get_args
+    from circuit_ci.providers.digikey.models import _MATCH_INCOMPATIBLE_REASONS
 
-    from circuit_ci.providers.digikey.models import _MATCH_INCOMPATIBLE_REASONS, DigikeyReasonCode
+    assert (
+        set(get_args(DigikeyReasonCode))
+        == _MATCH_INCOMPATIBLE_REASONS | _R4_MATCH_COMPATIBLE_REASONS
+    )
+    assert _MATCH_INCOMPATIBLE_REASONS.isdisjoint(_R4_MATCH_COMPATIBLE_REASONS)
 
-    allowed = {
-        "UNKNOWN_PRICE",
-        "UNKNOWN_QUANTITY",
-        "UNKNOWN_MOQ",
-        "UNKNOWN_DELIVERY",
-        "UNKNOWN_SHIPPING",
-        "UNKNOWN_LANDED_COST",
-        "UNKNOWN_ORDER_INCREMENT",
-        "ZERO_QUANTITY_AVAILABLE",
-        "APPLIED_FILTER_UNKNOWN",
-        "TARIFF_FILTER_UNKNOWN",
-    }
-    reasons = set(get_args(DigikeyReasonCode))
-    assert reasons == _MATCH_INCOMPATIBLE_REASONS | allowed
+
+@pytest.mark.parametrize(
+    "reason", sorted(set(get_args(DigikeyReasonCode)) - _R4_MATCH_COMPATIBLE_REASONS)
+)
+@pytest.mark.parametrize("json_mode", [False, True])
+def test_r4_matched_rejects_every_incompatible_reason(reason: str, json_mode: bool) -> None:
+    observation = matched_observation()
+    payload = json.loads(observation.model_dump_json()) if json_mode else observation.model_dump()
+    payload["reasons"].append(reason)
+    with pytest.raises(ValueError):
+        if json_mode:
+            DigikeyObservationV1.model_validate_json(json.dumps(payload))
+        else:
+            DigikeyObservationV1.model_validate(payload)
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+@pytest.mark.parametrize("not_needed", [False, True])
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        {"selected_current_sku": SKU, "packaging": "CUT_TAPE", "packaging_name": CUT_TAPE},
+        {"details_requested_sku": SKU},
+        {"supplier_name": "Fixture Supplier"},
+        {"observed_manufacturer": MANUFACTURER},
+        {"observed_mpn": MPN},
+        {"marketplace": False},
+        {"tariff_active": False},
+        {"region": "US"},
+        {"language": "en"},
+        {"currency": "USD"},
+        {"available_quantity": 0},
+        {"standard_package_quantity": 1},
+        {"minimum_order_quantity": 1},
+        {"max_distribution_quantity": 1},
+        {"lifecycle_status": "Active"},
+        {"product_discontinued": False},
+        {"product_end_of_life": False},
+        {"pricing_is_discontinued": False},
+        {"pricing_is_obsolete": False},
+        {"pricing_is_end_of_life": False},
+        {"manufacturer_lead_weeks": "12"},
+        {"product_url": PRODUCT_URL},
+        {"datasheet_url": DATASHEET_URL},
+        {"catalog_item_id": 1234567},
+        {"catalog_identity": "MALFORMED"},
+        {"http_status": 200},
+        {"retry_after_seconds": 0},
+        {"historical_alias_evidence": "NOT_OBSERVED"},
+        {"historical_alias_evidence": "OBSERVED"},
+        {
+            "applied_filters": {
+                "is_in_stock": False,
+                "exclude_marketplace": False,
+                "exclude_tariff": False,
+            }
+        },
+        {"coverage": "COMPLETE"},
+        {"coverage_limitations": ["PRICING_COUNT_UNKNOWN"]},
+        {"endpoint_provenance": ["PRODUCT_PRICING"]},
+        {
+            "endpoint_provenance": ["PRODUCT_PRICING"],
+            "quota_evidence": [{"operation": "PRODUCT_PRICING"}],
+        },
+        {"standard_pricing": [{"break_quantity": 1, "unit_price": "0.0123"}]},
+    ],
+)
+def test_r4_unobserved_supplier_facts_are_rejected(
+    mutation: dict[str, object], not_needed: bool, json_mode: bool
+) -> None:
+    request = make_request(
+        gap=make_gap(uncovered=0 if not_needed else 2),
+        historical_sku=HISTORICAL_SKU,
+        required_sku=SKU,
+    )
+    if not_needed:
+        supplier = Supplier()
+        observation = run(request, supplier)
+        assert observation.outcome == "NOT_NEEDED" and not supplier.requests
+    else:
+        with DigikeyClient(settings()) as client:
+            observation = resolve_gap(request, client)
+        assert observation.transport_mode == "OFFLINE"
+    assert observation.required_current_sku == SKU
+    assert observation.historical_sku_hint == HISTORICAL_SKU
+    assert DigikeyObservationV1.model_validate_json(observation.model_dump_json()) == observation
+    payload = json.loads(observation.model_dump_json()) if json_mode else observation.model_dump()
+    payload.update(mutation)
+    if not json_mode and "standard_pricing" in mutation:
+        payload["standard_pricing"] = [{"break_quantity": 1, "unit_price": Decimal("0.0123")}]
+    with pytest.raises(ValueError):
+        if json_mode:
+            DigikeyObservationV1.model_validate_json(json.dumps(payload))
+        else:
+            DigikeyObservationV1.model_validate(payload)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        Decimal("1E-257"),
+        Decimal("1E+257"),
+        Decimal("0E-257"),
+        Decimal("0E+257"),
+        Decimal("1" * 129),
+        Decimal("1.0E-256"),
+        Decimal("1" * 128 + "E+130"),
+    ],
+)
+@pytest.mark.parametrize("field", ["unit_price", "total_price"])
+def test_r4_outside_normalized_money_domain_is_rejected(value: Decimal, field: str) -> None:
+    tier = {"break_quantity": 1, "unit_price": Decimal("0.0123"), field: value}
+    with pytest.raises(ValueError):
+        DigikeyPriceTierV1.model_validate(tier)
+    with pytest.raises(ValueError):
+        DigikeyPriceTierV1.model_validate_json(json.dumps(tier, default=str))
+    observation = matched_observation()
+    payload = observation.model_dump()
+    payload["standard_pricing"][0][field] = value
+    with pytest.raises(ValueError):
+        DigikeyObservationV1.model_validate(payload)
+    payload = json.loads(observation.model_dump_json())
+    payload["standard_pricing"][0][field] = str(value)
+    with pytest.raises(ValueError):
+        DigikeyObservationV1.model_validate_json(json.dumps(payload))
+
+
+@given(
+    digits=st.lists(st.integers(min_value=0, max_value=9), min_size=1, max_size=128),
+    exponent=st.integers(min_value=-256, max_value=256),
+)
+@hypothesis_settings(max_examples=100, deadline=None)
+def test_r4_bounded_money_round_trip_preserves_exact_coefficient(
+    digits: list[int], exponent: int
+) -> None:
+    value = Decimal((0, tuple(digits), exponent))
+    if abs(value.adjusted()) > 256:
+        with pytest.raises(ValueError):
+            DigikeyPriceTierV1(break_quantity=1, unit_price=value)
+        return
+    tier = DigikeyPriceTierV1(break_quantity=1, unit_price=value, total_price=value)
+    restored = DigikeyPriceTierV1.model_validate_json(tier.model_dump_json())
+    assert restored.unit_price.as_tuple() == value.as_tuple()
+    assert restored.total_price is not None
+    assert restored.total_price.as_tuple() == value.as_tuple()
+
+
+@pytest.mark.parametrize("number", ["0.001e-128", "0." + "0" * 126 + "1e-128", "1" * 128 + "e128"])
+def test_r4_wire_money_round_trip_at_lexical_bound(number: str) -> None:
+    body = encode(details_payload()).replace("0.0123", number, 1)
+    observation = run(make_request(), Supplier(details=httpx2.Response(200, text=body)))
+    assert observation.outcome == "MATCHED"
+    restored = DigikeyObservationV1.model_validate_json(observation.model_dump_json())
+    assert restored.standard_pricing[0].unit_price.as_tuple() == Decimal(number).as_tuple()
+
+
+@pytest.mark.parametrize("phase", ["pricing", "details"])
+@pytest.mark.parametrize(
+    "kind,outcome", [(httpx2.ReadTimeout, "TIMEOUT"), (httpx2.ReadError, "UNAVAILABLE")]
+)
+@pytest.mark.parametrize("headers_received", [False, True])
+def test_r4_failure_status_is_from_current_attempt(
+    phase: str, kind: type[httpx2.RequestError], outcome: str, headers_received: bool
+) -> None:
+    class InterruptedBody(httpx2.SyncByteStream):
+        def __iter__(self):
+            yield b"{"
+            raise kind("synthetic interrupted body")
+
+    result = (
+        httpx2.Response(200, stream=InterruptedBody(), headers={"X-RateLimit-Remaining": "3"})
+        if headers_received
+        else kind("synthetic pre-header failure")
+    )
+    supplier = Supplier(**{phase: result})
+    events = []
+    with DigikeyClient(
+        settings(), transport=httpx2.MockTransport(supplier), diagnostics=events.append
+    ) as client:
+        observation = resolve_gap(make_request(), client)
+    assert observation.outcome == outcome
+    expected_status = 200 if headers_received else None
+    assert observation.http_status == events[-1].http_status == expected_status
+    assert supplier.count("/pricing") == 1
+    assert supplier.count("/productdetails") == (1 if phase == "details" else 0)
+    if headers_received:
+        assert observation.quota_evidence[-1].rate_remaining == 3
+
+
+def test_r4_quota_refusal_before_details_has_no_stale_status() -> None:
+    supplier = Supplier(
+        pricing=httpx2.Response(
+            200, text=encode(pricing_payload()), headers={"X-RateLimit-Remaining": "0"}
+        )
+    )
+    observation = run(make_request(), supplier)
+    assert observation.outcome == "QUOTA_EXHAUSTED"
+    assert supplier.count("/productdetails") == 0
+    assert observation.http_status is None
+    assert observation.quota_evidence[-1].rate_remaining == 0
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        PRODUCT_URL.replace("/en/", "/fr/"),
+        PRODUCT_URL.replace(".com/", ".com:/"),
+        " " + PRODUCT_URL,
+        PRODUCT_URL + "?",
+        PRODUCT_URL + "#",
+        PRODUCT_URL + "\t",
+    ],
+)
+def test_r4_catalog_shape_is_rejected_by_helper_and_adapter(url: str) -> None:
+    assert parse_digikey_product_url(url).kind == "MALFORMED"
+    details = details_payload()
+    only_details_product(details)["ProductUrl"] = url
+    observation = run(make_request(), Supplier(details=details))
+    assert observation.outcome != "MATCHED"
+
+
+@pytest.mark.parametrize("field", ["ProductUrl", "DatasheetUrl"])
+def test_r4_unencodable_provider_url_retains_response_status(field: str) -> None:
+    details = details_payload()
+    only_details_product(details)[field] = "https://fixture.invalid/\ud800"
+    observation = run(make_request(), Supplier(details=details))
+    assert observation.outcome == "INVALID_RESPONSE"
+    assert observation.http_status == 200
+
+
+def test_r4_invalid_potentially_eligible_sku_prevents_exhaustive_negative() -> None:
+    pricing = pricing_payload(
+        products=[
+            pricing_product(
+                ProductVariations=[
+                    pricing_variation(DigiKeyProductNumber="bad/sku"),
+                    pricing_variation(PackageType={"Name": "Reel"}, DigiKeyProductNumber="reel"),
+                ]
+            )
+        ]
+    )
+    supplier = Supplier(pricing=pricing)
+    observation = run(make_request(), supplier)
+    assert observation.outcome == "HOLD"
+    assert "INVALID_SKU" in observation.reasons
+    assert supplier.count("/productdetails") == 0
+
+
+def test_r4_json_ingress_cannot_be_relaxed() -> None:
+    for record in (
+        matched_observation(),
+        DigikeyPriceTierV1(break_quantity=1, unit_price=Decimal("0.0123")),
+    ):
+        for options in ({"strict": False}, {"extra": "ignore"}, {"extra": "allow"}):
+            with pytest.raises(ValueError):
+                type(record).model_validate_json(record.model_dump_json(), **options)
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+@pytest.mark.parametrize(
+    "base,mutation",
+    [
+        ("matched", {"http_status": 401}),
+        ("matched", {"retry_after_seconds": 20}),
+        ("matched", {"available_quantity": 0, "reasons": ["UNKNOWN_QUANTITY"]}),
+        (
+            "matched",
+            {
+                "requested_filters": {
+                    "is_in_stock": True,
+                    "exclude_marketplace": False,
+                    "exclude_tariff": False,
+                }
+            },
+        ),
+        ("matched", {"quota_evidence": []}),
+        ("negative", {"reasons": ["RATE_LIMITED"]}),
+        ("negative", {"supplier_name": "Fixture supplier"}),
+        (
+            "negative",
+            {"endpoint_provenance": ["OAUTH2_TOKEN", "PRODUCT_PRICING", "PRODUCT_DETAILS"]},
+        ),
+        ("unauthorized", {"http_status": 200}),
+        ("unauthorized", {"endpoint_provenance": [], "quota_evidence": []}),
+    ],
+)
+def test_r4_outcome_semantics_reject_contradictions(
+    base: str, mutation: dict[str, object], json_mode: bool
+) -> None:
+    if base == "matched":
+        observation = matched_observation()
+    elif base == "negative":
+        observation = run(
+            make_request(), Supplier(pricing=pricing_payload(products=[], products_count=0))
+        )
+        assert observation.outcome == "NO_MATCH"
+    else:
+        observation = run(make_request(), Supplier(pricing=httpx2.Response(401)))
+        assert observation.outcome == "UNAUTHORIZED"
+    assert DigikeyObservationV1.model_validate_json(observation.model_dump_json()) == observation
+    payload = json.loads(observation.model_dump_json()) if json_mode else observation.model_dump()
+    payload.update(mutation)
+    with pytest.raises(ValueError):
+        if json_mode:
+            DigikeyObservationV1.model_validate_json(json.dumps(payload))
+        else:
+            DigikeyObservationV1.model_validate(payload)
+
+
+@pytest.mark.parametrize("case", ["count", "duplicate_price", "surrogate_supplier"])
+def test_r4_invalid_semantic_response_retains_received_status(case: str) -> None:
+    pricing, details = pricing_payload(), details_payload()
+    if case == "count":
+        pricing["ProductsCount"] = 0
+    elif case == "duplicate_price":
+        only_details_variation(details)["StandardPricing"] = [
+            price_tier(1, "1"),
+            price_tier(1, "2"),
+        ]
+    else:
+        only_details_variation(details)["Supplier"] = {"Name": "\ud800"}
+    observation = run(make_request(), Supplier(pricing=pricing, details=details))
+    assert observation.outcome == "INVALID_RESPONSE"
+    assert observation.http_status == 200

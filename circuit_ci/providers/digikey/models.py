@@ -14,7 +14,7 @@ import re
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Annotated, Any, Literal, Self
 from urllib.parse import urlsplit
 
@@ -551,22 +551,32 @@ _MAX_NUMERIC_MANTISSA_DIGITS = 128
 _MAX_NUMERIC_EXPONENT_ABS = 128
 
 
+def _require_normalized_decimal(value: Decimal) -> Decimal:
+    """Bound the exact coefficient and exponent without rounding or rescaling."""
+    if not value.is_finite():
+        raise ValueError("decimal must be finite")
+    components = value.as_tuple()
+    if len(components.digits) > _MAX_NUMERIC_MANTISSA_DIGITS:
+        raise ValueError("normalized mantissa too large")
+    exponent_bound = _MAX_NUMERIC_EXPONENT_ABS + _MAX_NUMERIC_MANTISSA_DIGITS
+    if (
+        not isinstance(components.exponent, int)
+        or abs(components.exponent) > exponent_bound
+        or abs(value.adjusted()) > exponent_bound
+    ):
+        raise ValueError("normalized exponent too large")
+    return value
+
+
 def _parse_canonical_decimal_string(value: str) -> Decimal:
     match = re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", value)
     if not match:
         raise ValueError("decimal string must be a canonical finite decimal")
-    decimal = Decimal(value)
-    if not decimal.is_finite():
-        raise ValueError("decimal must be finite")
-    digits = decimal.as_tuple().digits
-    if len(digits) > _MAX_NUMERIC_MANTISSA_DIGITS:
-        raise ValueError("normalized mantissa too large")
-    if (
-        decimal != 0
-        and abs(decimal.adjusted()) > _MAX_NUMERIC_EXPONENT_ABS + _MAX_NUMERIC_MANTISSA_DIGITS
-    ):
-        raise ValueError("normalized exponent too large")
-    return decimal
+    try:
+        decimal = Decimal(value)
+    except InvalidOperation:
+        raise ValueError("invalid decimal string") from None
+    return _require_normalized_decimal(decimal)
 
 
 def _coerce_price_tier_money(data: object) -> None:
@@ -591,6 +601,11 @@ class DigikeyPriceTierV1(StrictStateModel):
     break_quantity: Annotated[int, Field(gt=0)]
     unit_price: Annotated[Decimal, Field(ge=0)]
     total_price: Annotated[Decimal, Field(ge=0)] | None = None
+
+    @field_validator("unit_price", "total_price")
+    @classmethod
+    def _bounded_money(cls, value: Decimal | None) -> Decimal | None:
+        return None if value is None else _require_normalized_decimal(value)
 
     @classmethod
     def model_validate_json(
@@ -862,51 +877,66 @@ class DigikeyObservationV1(StrictStateModel):
             raise ValueError("live_procurement_qualified must be Boolean false")
         return False
 
+    def _require_no_supplier_evidence(self) -> None:
+        """No request was made: preserve only request-side facts and unknowns."""
+        forbidden = (
+            "selected_current_sku",
+            "details_requested_sku",
+            "packaging_name",
+            "packaging",
+            "supplier_name",
+            "observed_manufacturer",
+            "observed_mpn",
+            "marketplace",
+            "tariff_active",
+            "region",
+            "language",
+            "currency",
+            "available_quantity",
+            "standard_package_quantity",
+            "minimum_order_quantity",
+            "max_distribution_quantity",
+            "lifecycle_status",
+            "product_discontinued",
+            "product_end_of_life",
+            "pricing_is_discontinued",
+            "pricing_is_obsolete",
+            "pricing_is_end_of_life",
+            "manufacturer_lead_weeks",
+            "product_url",
+            "datasheet_url",
+            "catalog_item_id",
+            "http_status",
+            "retry_after_seconds",
+        )
+        if any(getattr(self, field) is not None for field in forbidden):
+            raise ValueError("unobserved supplier facts are forbidden")
+        if self.standard_pricing or self.endpoint_provenance or self.quota_evidence:
+            raise ValueError("unobserved supplier request evidence is forbidden")
+        if self.historical_alias_evidence != "UNKNOWN" or self.catalog_identity != "UNKNOWN":
+            raise ValueError("unobserved supplier identity evidence is forbidden")
+        if any(
+            v is not None
+            for v in (
+                self.applied_filters.is_in_stock,
+                self.applied_filters.exclude_marketplace,
+                self.applied_filters.exclude_tariff,
+            )
+        ):
+            raise ValueError("unobserved applied filters are forbidden")
+        if self.coverage != "UNKNOWN" or self.coverage_limitations:
+            raise ValueError("unobserved search coverage is forbidden")
+
     @model_validator(mode="after")
     def _evidence_consistent(self) -> Self:
         if self.outcome == "NOT_NEEDED":
             if self.uncovered_qty != 0:
                 raise ValueError("NOT_NEEDED requires a zero uncovered quantity")
-            forbidden = (
-                "selected_current_sku",
-                "details_requested_sku",
-                "packaging_name",
-                "packaging",
-                "supplier_name",
-                "observed_manufacturer",
-                "observed_mpn",
-                "marketplace",
-                "tariff_active",
-                "region",
-                "language",
-                "currency",
-                "available_quantity",
-                "standard_package_quantity",
-                "minimum_order_quantity",
-                "max_distribution_quantity",
-                "lifecycle_status",
-                "product_discontinued",
-                "product_end_of_life",
-                "pricing_is_discontinued",
-                "pricing_is_obsolete",
-                "pricing_is_end_of_life",
-                "manufacturer_lead_weeks",
-                "product_url",
-                "datasheet_url",
-                "catalog_item_id",
-                "http_status",
-                "retry_after_seconds",
-            )
-            if any(getattr(self, field) is not None for field in forbidden):
-                raise ValueError("NOT_NEEDED must not carry selected supplier facts")
-            if self.standard_pricing or self.endpoint_provenance or self.quota_evidence:
-                raise ValueError("NOT_NEEDED must not carry supplier request evidence")
-            if self.historical_alias_evidence == "OBSERVED":
-                raise ValueError("NOT_NEEDED must not carry supplier alias evidence")
-            if self.catalog_identity != "UNKNOWN":
-                raise ValueError("NOT_NEEDED must not carry catalog identity")
         elif self.uncovered_qty <= 0:
             raise ValueError("a positive uncovered quantity is required for supplier work")
+
+        if self.outcome == "NOT_NEEDED" or self.transport_mode == "OFFLINE":
+            self._require_no_supplier_evidence()
 
         if self.packaging is not None and self.packaging_name is None:
             raise ValueError("normalized packaging requires its provider name")
@@ -933,42 +963,6 @@ class DigikeyObservationV1(StrictStateModel):
 
         if self.historical_alias_evidence == "OBSERVED" and self.historical_sku_hint is None:
             raise ValueError("observed historical alias requires a historical SKU hint")
-
-        if self.transport_mode == "OFFLINE":
-            if self.endpoint_provenance or self.quota_evidence:
-                raise ValueError("offline observations must not claim endpoint attempts")
-            if self.http_status is not None or self.retry_after_seconds is not None:
-                raise ValueError("offline observations must not carry HTTP status")
-            offline_forbidden = (
-                "supplier_name",
-                "observed_manufacturer",
-                "observed_mpn",
-                "marketplace",
-                "tariff_active",
-                "region",
-                "language",
-                "currency",
-                "available_quantity",
-                "standard_package_quantity",
-                "minimum_order_quantity",
-                "max_distribution_quantity",
-                "lifecycle_status",
-                "product_discontinued",
-                "product_end_of_life",
-                "pricing_is_discontinued",
-                "pricing_is_obsolete",
-                "pricing_is_end_of_life",
-                "manufacturer_lead_weeks",
-                "product_url",
-                "datasheet_url",
-                "catalog_item_id",
-            )
-            if any(getattr(self, field) is not None for field in offline_forbidden):
-                raise ValueError("offline observations must not carry supplier facts")
-            if self.standard_pricing or self.historical_alias_evidence == "OBSERVED":
-                raise ValueError("offline observations must not carry supplier facts")
-            if self.catalog_identity != "UNKNOWN":
-                raise ValueError("offline observations must not carry catalog identity")
 
         if len(self.endpoint_provenance) != len(set(self.endpoint_provenance)):
             raise ValueError("endpoint provenance must be unique")

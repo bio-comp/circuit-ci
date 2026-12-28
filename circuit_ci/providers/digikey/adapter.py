@@ -11,10 +11,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, Literal, TypedDict
+from typing import Literal, TypedDict
 from urllib.parse import urlsplit
 
-from ...core.sourcing import Packaging
+from ...core.sourcing import InventoryRequirementV1, Packaging
 from .client import (
     DigikeyClient,
     DigikeyClientError,
@@ -642,7 +642,7 @@ def resolve_gap(request: DigikeyGapRequestV1, client: DigikeyClient) -> DigikeyO
 
 def _resolve_gap_validated(
     validated: DigikeyGapRequestV1,
-    requirement: Any,
+    requirement: InventoryRequirementV1,
     builder: _ObservationBuilder,
     client: DigikeyClient,
 ) -> DigikeyObservationV1:
@@ -653,6 +653,7 @@ def _resolve_gap_validated(
 
     budget = client.new_budget()
     builder.budget = budget
+    builder.http_status = None
     try:
         pricing_call = client.fetch_pricing(requirement.part.mpn, budget)
     except DigikeyClientError as error:
@@ -725,6 +726,7 @@ def _resolve_gap_validated(
             "INVALID_RESPONSE", ("INVALID_RESPONSE",), http_status=pricing_call.status_code
         )
     builder.fields["details_requested_sku"] = sku
+    builder.http_status = None
     try:
         details_call = client.fetch_product_details(sku, budget)
     except DigikeyClientError as error:
