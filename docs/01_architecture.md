@@ -572,10 +572,20 @@ separately from the final normalized outcome. The count describes exact
 manufacturer/MPN identities on the consumed page, not the entire supplier
 catalog; it is unknown before selection. A selection HOLD with no exact
 identities must reflect missing identity evidence, not an evaluated package
-variation. Locale refusals distinguish known incompatible locale from
-missing locale evidence; missing details locale may retain earlier pricing
-locale fields, with an explicit details-locale limitation. A completed empty, mismatched,
-ambiguous or conflicting selection does not require details. A negative
+variation. Pricing CONFLICT requires a SKU-selection basis (an exact identity
+or an explicitly required SKU); a REQUIRED_SKU_MISMATCH requires an explicit
+SKU requirement. NO_ELIGIBLE_VARIATION is a fallback, not a companion to a
+specific variation-rejection reason. Multiple specific rejections may coexist.
+The one consumed pricing page cannot establish both PRICING_TRUNCATED
+(known count) and PRICING_COUNT_UNKNOWN. Independent limitations, such as
+unusable pricing locale, may still make overall coverage unknown despite
+known truncation. Missing variation data is distinct from pagination coverage.
+Locale refusals distinguish known incompatible locale from missing locale
+evidence: a complete incompatible details locale cannot be classified as
+unknown; a partially missing locale remains unknown, and completely absent
+details locale may retain the supported earlier pricing locale with an explicit
+details-locale limitation. A completed empty, mismatched, ambiguous or
+conflicting selection does not require details. A negative
 selection becomes HOLD when coverage or filter evidence is insufficient for
 an exhaustive conclusion. Only an eligible retained candidate requires a
 later details operation; a local quota or budget refusal cannot replace an
@@ -594,14 +604,27 @@ A valid details payload may establish independent catalog or lifecycle
 evidence before final variant normalization. Cross-endpoint conflicts precede
 lifecycle evaluation; each explicit details catalog reason must agree with
 its evaluated state, while compound conflicts need not include a separate
-reason for every partial fact. Lifecycle contradiction stops normalization.
+reason for every partial fact. Zero matching details SKU variations
+(SKU_DISAGREEMENT), multiple matches (DETAILS_SKU_AMBIGUOUS), and one matching
+variation with incompatible packaging (DETAILS_PACKAGE_DISAGREEMENT) are
+mutually exclusive. Independent manufacturer, MPN and catalog conflicts can
+coexist with any one of them. A known catalog mismatch is a terminal conflict:
+it cannot be reclassified as a later INVALID_RESPONSE. This does not exclude
+a confirmed catalog followed by invalid price tiers, or a MALFORMED catalog
+classification retained before a Unicode text-normalization failure.
+Lifecycle contradiction stops normalization.
 All selected facts, including a selected HOLD, require exact requested
 manufacturer/MPN, supported cut-tape packaging and locale, confirmed catalog,
 and the pricing-selected details SKU (including any required SKU). Variant
 facts are committed together only after potentially failing semantic text
 and price normalization succeeds. Completed variant observations admit only
 pricing context and applicable informational limitations; earlier semantic
-rejection or operational failure reasons are incompatible. The same
+rejection or operational failure reasons are incompatible. Four informational
+reasons are bidirectionally bound to the completed variant facts for both
+MATCHED and selected HOLD: ZERO_QUANTITY_AVAILABLE for zero quantity,
+UNKNOWN_QUANTITY for absent quantity, UNKNOWN_MOQ for absent MOQ, and
+UNKNOWN_PRICE for an empty normalized price-tier list. They are required
+when their condition holds and rejected when it does not. The same
 coverage/filter decision determines MATCHED versus selected HOLD during
 construction and ingress. Earlier pricing limitations can remain alongside
 the actual later terminal failure; unrelated terminal reasons cannot.

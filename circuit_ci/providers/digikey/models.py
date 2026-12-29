@@ -979,34 +979,31 @@ _PRICING_CONFLICT_REASONS = frozenset(
         "CATALOG_IDENTITY_MISMATCH",
     }
 )
+_PRICING_VARIATION_REJECTION_REASONS = frozenset(
+    {
+        "PACKAGING_MISMATCH",
+        "PACKAGING_MISSING",
+        "CURRENT_SKU_MISSING",
+        "INVALID_SKU",
+        "REQUIRED_SKU_MISMATCH",
+    }
+)
 _PRICING_SELECTION_REASONS: dict[DigikeyPricingSelection, frozenset[str]] = {
     "NOT_EVALUATED": frozenset(),
     "NO_MATCH": frozenset({"EMPTY_SEARCH"}),
     "MISMATCH": _PRICING_MISMATCH_REASONS | _PRICING_IDENTITY_REASONS,
     "AMBIGUOUS": frozenset({"MULTIPLE_ELIGIBLE_VARIATIONS"}),
     "HOLD": _PRICING_IDENTITY_REASONS
-    | frozenset(
-        {
-            "PACKAGING_MISMATCH",
-            "PACKAGING_MISSING",
-            "CURRENT_SKU_MISSING",
-            "INVALID_SKU",
-            "REQUIRED_SKU_MISMATCH",
-            "NO_ELIGIBLE_VARIATION",
-        }
-    ),
+    | _PRICING_VARIATION_REJECTION_REASONS
+    | frozenset({"NO_ELIGIBLE_VARIATION"}),
     "CONFLICT": _PRICING_CONFLICT_REASONS,
     "ELIGIBLE": frozenset(),
 }
-_DETAILS_CONFLICT_REASONS = frozenset(
-    {
-        "DETAILS_MANUFACTURER_MISMATCH",
-        "DETAILS_MPN_MISMATCH",
-        "DETAILS_PACKAGE_DISAGREEMENT",
-        "SKU_DISAGREEMENT",
-        "DETAILS_SKU_AMBIGUOUS",
-        "CATALOG_IDENTITY_MISMATCH",
-    }
+_DETAILS_SKU_CARDINALITY_REASONS = frozenset(
+    {"SKU_DISAGREEMENT", "DETAILS_SKU_AMBIGUOUS", "DETAILS_PACKAGE_DISAGREEMENT"}
+)
+_DETAILS_CONFLICT_REASONS = _DETAILS_SKU_CARDINALITY_REASONS | frozenset(
+    {"DETAILS_MANUFACTURER_MISMATCH", "DETAILS_MPN_MISMATCH", "CATALOG_IDENTITY_MISMATCH"}
 )
 _DETAILS_PARTIAL_REASONS = frozenset(
     {
@@ -1187,14 +1184,7 @@ class DigikeyObservationV1(StrictStateModel):
         break_quantities = [tier.break_quantity for tier in self.standard_pricing]
         if break_quantities != sorted(set(break_quantities)):
             raise ValueError("price tiers require unique ascending break quantities")
-        if "UNKNOWN_QUANTITY" in self.reasons and self.available_quantity is not None:
-            raise ValueError("UNKNOWN_QUANTITY contradicts known available quantity")
-        if "ZERO_QUANTITY_AVAILABLE" in self.reasons and self.available_quantity != 0:
-            raise ValueError("ZERO_QUANTITY_AVAILABLE contradicts available quantity")
-        if "UNKNOWN_MOQ" in self.reasons and self.minimum_order_quantity is not None:
-            raise ValueError("UNKNOWN_MOQ contradicts known MOQ")
-        if "UNKNOWN_PRICE" in self.reasons and self.standard_pricing:
-            raise ValueError("UNKNOWN_PRICE contradicts known pricing")
+        self._require_informational_reason_consistency()
         if (
             self.requested_filters.is_in_stock,
             self.requested_filters.exclude_marketplace,
@@ -1208,6 +1198,8 @@ class DigikeyObservationV1(StrictStateModel):
         self._require_resolution_semantics(history)
         quota_ops = {evidence.operation for evidence in self.quota_evidence}
 
+        if {"PRICING_TRUNCATED", "PRICING_COUNT_UNKNOWN"} <= set(self.coverage_limitations):
+            raise ValueError("reported pricing count cannot be both known and unknown")
         if self.coverage == "COMPLETE" and {
             "PRICING_TRUNCATED",
             "PRICING_COUNT_UNKNOWN",
@@ -1255,6 +1247,25 @@ class DigikeyObservationV1(StrictStateModel):
                 raise ValueError("failure outcomes require attempted endpoint provenance")
             self._require_failure_evidence(quota_ops)
         return self
+
+    def _require_informational_reason_consistency(self) -> None:
+        """Selected observations must disclose each applicable missing or zero fact."""
+        applicable = {
+            "UNKNOWN_QUANTITY": self.available_quantity is None,
+            "ZERO_QUANTITY_AVAILABLE": self.available_quantity == 0,
+            "UNKNOWN_MOQ": self.minimum_order_quantity is None,
+            "UNKNOWN_PRICE": not self.standard_pricing,
+        }
+        reasons = set(self.reasons)
+        completed_variant = self.selected_current_sku is not None and self.outcome in {
+            "MATCHED",
+            "HOLD",
+        }
+        for reason, applies in applicable.items():
+            if reason in reasons and not applies:
+                raise ValueError(f"{reason} contradicts observed facts")
+            if completed_variant and applies and reason not in reasons:
+                raise ValueError(f"selected variant must retain {reason}")
 
     def _validate_attempt_history(self) -> _AttemptHistory:
         """Replay the bounded wire protocol, with quota paired at header arrival."""
@@ -1603,6 +1614,12 @@ class DigikeyObservationV1(StrictStateModel):
             raise ValueError("empty pricing result cannot contain an exact identity")
         if selection in {"ELIGIBLE", "AMBIGUOUS"} and not count:
             raise ValueError("eligible selection requires an exact identity")
+        if selection == "CONFLICT" and not count and self.required_current_sku is None:
+            raise ValueError("pricing conflict requires an exact identity or required SKU")
+        if "REQUIRED_SKU_MISMATCH" in semantic and self.required_current_sku is None:
+            raise ValueError("required SKU mismatch requires an explicit SKU requirement")
+        if "NO_ELIGIBLE_VARIATION" in semantic and semantic & _PRICING_VARIATION_REJECTION_REASONS:
+            raise ValueError("no eligible variation is a fallback, not a specific rejection")
         if selection != "NOT_EVALUATED":
             self._require_pricing_context_consistency(selected=selected)
             if "PRICING_LOCALE_UNUSABLE" in self.coverage_limitations or (
@@ -1660,6 +1677,10 @@ class DigikeyObservationV1(StrictStateModel):
             if details:
                 if self.outcome != "INVALID_RESPONSE" or self.http_status != 200:
                     raise ValueError("validated details can end only in a semantic failure")
+                if self.catalog_identity == "MISMATCH":
+                    raise ValueError(
+                        "semantic invalid response cannot skip a prior catalog conflict"
+                    )
                 if self._lifecycle_contradiction():
                     raise ValueError(
                         "semantic invalid response cannot skip a prior lifecycle conflict"
@@ -1743,6 +1764,8 @@ class DigikeyObservationV1(StrictStateModel):
         if self.outcome == "CONFLICT":
             if not semantic or not semantic <= _DETAILS_CONFLICT_REASONS:
                 raise ValueError("details conflict requires applicable identity reasons")
+            if len(semantic & _DETAILS_SKU_CARDINALITY_REASONS) > 1:
+                raise ValueError("details SKU cardinality conflict reasons are mutually exclusive")
             if self.catalog_identity == "MISMATCH" and "CATALOG_IDENTITY_MISMATCH" not in semantic:
                 raise ValueError("catalog mismatch must remain explicit in details conflict")
         elif self.outcome == "HOLD":
@@ -1769,8 +1792,16 @@ class DigikeyObservationV1(StrictStateModel):
             raise ValueError("locale refusal must retain its unusable-locale limitation")
         if mismatch in self.reasons and (missing or locale == _SUPPORTED_LOCALE):
             raise ValueError("locale mismatch requires a known incompatible locale")
-        # Missing details locale can preserve the previous pricing locale;
-        # only pricing has no earlier product response to fall back on.
+        # Completely absent details locale can preserve the supported earlier
+        # pricing locale. A complete incompatible locale must be a mismatch.
+        if (
+            details
+            and "DETAILS_LOCALE_UNKNOWN" in self.reasons
+            and not missing
+            and locale != _SUPPORTED_LOCALE
+        ):
+            raise ValueError("known incompatible details locale cannot be unknown")
+        # Only pricing has no earlier product response to fall back on.
         if not details and (
             self.coverage != "UNKNOWN" or ("LOCALE_UNKNOWN" in self.reasons and not missing)
         ):
