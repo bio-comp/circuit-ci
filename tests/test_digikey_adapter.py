@@ -2252,3 +2252,275 @@ def test_r6_alias_inspection_preserved_for_packaging_mismatch(json_mode: bool) -
         _r5_validate_mutation(
             observation, {"historical_alias_population_inspected": False}, json_mode
         )
+
+
+# R7: use genuine synthetic resolution histories as the base for ingress
+# controls. The original independent witnesses remain outside the repository.
+@pytest.mark.parametrize("json_mode", [False, True])
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        {"observed_manufacturer": "Another Manufacturer"},
+        {"observed_mpn": "Another-MPN"},
+        {"packaging_name": "Tape & Reel"},
+        {"requested_packaging": "REEL"},
+        {"reasons": ["COVERAGE_LIMITED", "DETAILS_MPN_MISMATCH"]},
+        {"reasons": ["COVERAGE_LIMITED", "UNAUTHORIZED"]},
+        {"reasons": ["COVERAGE_LIMITED", "PACKAGING_UNSUPPORTED"]},
+        {"reasons": ["COVERAGE_LIMITED", "EMPTY_SEARCH"]},
+        {"outcome": "INVALID_RESPONSE", "http_status": 200, "reasons": ["INVALID_RESPONSE"]},
+        {"reasons": ["COVERAGE_LIMITED", "APPLIED_FILTER_CONFLICT"]},
+        {"reasons": ["COVERAGE_LIMITED", "COVERAGE_UNKNOWN"]},
+    ],
+)
+def test_r7_discriminator_selected_hold(mutation: dict[str, object], json_mode: bool) -> None:
+    observation = run(
+        make_request(historical_sku=HISTORICAL_SKU),
+        Supplier(pricing=pricing_payload(products_count=3)),
+    )
+    assert observation.outcome == "HOLD"
+    assert observation.selected_current_sku == SKU
+    assert observation.available_quantity == 500
+    assert _r5_validate_mutation(observation, {}, json_mode) == observation
+    with pytest.raises(ValidationError):
+        _r5_validate_mutation(observation, mutation, json_mode)
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+@pytest.mark.parametrize("selection", ["empty", "mismatch", "candidate"])
+def test_r7_discriminator_required_continuation(selection: str, json_mode: bool) -> None:
+    if selection == "empty":
+        pricing = pricing_payload(products=[], products_count=0)
+    elif selection == "mismatch":
+        pricing = pricing_payload(products=[pricing_product(ManufacturerProductNumber="Wrong-MPN")])
+    else:
+        pricing = pricing_payload()
+    response = json_response(pricing)
+    response.headers["X-RateLimit-Remaining"] = "0"
+    supplier = Supplier(pricing=response)
+    observation = run(make_request(), supplier)
+    assert supplier.count("/productdetails") == 0
+    assert observation.http_status is None
+    assert _r5_validate_mutation(observation, {}, json_mode) == observation
+    if selection == "candidate":
+        assert observation.outcome == "QUOTA_EXHAUSTED"
+        assert observation.details_requested_sku == SKU
+        mutation: dict[str, object] = {"details_requested_sku": None}
+    else:
+        assert observation.outcome == ("NO_MATCH" if selection == "empty" else "MISMATCH")
+        assert observation.details_requested_sku is None
+        mutation = {"outcome": "QUOTA_EXHAUSTED", "reasons": ["QUOTA_EXHAUSTED"]}
+    with pytest.raises(ValidationError):
+        _r5_validate_mutation(observation, mutation, json_mode)
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+@pytest.mark.parametrize("wrong_identity", ["mpn", "manufacturer"])
+def test_r7_discriminator_alias_population(wrong_identity: str, json_mode: bool) -> None:
+    product = pricing_product(OtherNames=[HISTORICAL_SKU])
+    if wrong_identity == "mpn":
+        product["ManufacturerProductNumber"] = "Wrong-MPN"
+    else:
+        product["Manufacturer"] = {"Id": 42, "Name": "Wrong Maker"}
+    observation = run(
+        make_request(historical_sku=HISTORICAL_SKU),
+        Supplier(pricing=pricing_payload(products=[product])),
+    )
+    assert observation.outcome == "MISMATCH"
+    assert observation.historical_alias_evidence == "UNKNOWN"
+    with pytest.raises(ValidationError):
+        _r5_validate_mutation(
+            observation,
+            {
+                "historical_alias_evidence": "NOT_OBSERVED",
+                "historical_alias_population_inspected": True,
+            },
+            json_mode,
+        )
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+@pytest.mark.parametrize("state", ["UNKNOWN", "MISMATCH"])
+def test_r7_discriminator_catalog_reason(state: str, json_mode: bool) -> None:
+    details = details_payload()
+    only_details_product(details)["ProductUrl"] = "not-a-product-link"
+    observation = run(make_request(), Supplier(details=details))
+    assert observation.outcome == "HOLD"
+    assert observation.catalog_identity == "MALFORMED"
+    with pytest.raises(ValidationError):
+        _r5_validate_mutation(observation, {"catalog_identity": state}, json_mode)
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+def test_r7_discriminator_details_conflict_cannot_claim_lifecycle(json_mode: bool) -> None:
+    details = details_payload()
+    only_details_product(details)["Manufacturer"] = {"Id": 42, "Name": "Wrong Maker"}
+    observation = run(make_request(), Supplier(details=details))
+    assert observation.outcome == "CONFLICT"
+    assert observation.catalog_identity == "CONFIRMED"
+    assert observation.lifecycle_status is None
+    with pytest.raises(ValidationError):
+        _r5_validate_mutation(
+            observation, {"lifecycle_status": "Active", "product_discontinued": False}, json_mode
+        )
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+def test_r7_discriminator_failed_details_cannot_claim_empty_pricing(json_mode: bool) -> None:
+    observation = run(make_request(), Supplier(details=httpx2.Response(404)))
+    assert observation.outcome == "NOT_FOUND"
+    with pytest.raises(ValidationError):
+        _r5_validate_mutation(
+            observation, {"reasons": ["DETAILS_NOT_FOUND", "EMPTY_SEARCH"]}, json_mode
+        )
+
+
+@pytest.mark.parametrize("field", ["Supplier", "ManufacturerLeadWeeks"])
+def test_r7_discriminator_failed_normalization_is_atomic(field: str) -> None:
+    details = details_payload()
+    if field == "Supplier":
+        only_details_variation(details)["Supplier"] = {"Name": "\ud800"}
+    else:
+        only_details_product(details)["ManufacturerLeadWeeks"] = "\ud800"
+    observation = run(make_request(), Supplier(details=details))
+    assert observation.outcome == "INVALID_RESPONSE"
+    assert observation.http_status == 200
+    assert observation.catalog_identity == "CONFIRMED"
+    assert observation.selected_current_sku is None
+    assert observation.observed_manufacturer is None
+    assert observation.available_quantity is None
+    assert not observation.standard_pricing
+    assert DigikeyObservationV1.model_validate_json(observation.model_dump_json()) == observation
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+def test_r7_pricing_decision_and_population_preserved(json_mode: bool) -> None:
+    # Two exact products, but only one eligible variation. The historical
+    # alias belongs to the selected product, not the other exact product.
+    product = pricing_product(OtherNames=[HISTORICAL_SKU])
+    other = pricing_product(
+        OtherNames=[],
+        ProductVariations=[
+            pricing_variation(
+                DigiKeyProductNumber=OTHER_SKU,
+                PackageType={"Id": 3, "Name": "Tape & Reel (TR)"},
+            )
+        ],
+    )
+    observation = run(
+        make_request(historical_sku=HISTORICAL_SKU),
+        Supplier(pricing=pricing_payload(products=[product, other], products_count=2)),
+    )
+    assert observation.outcome == "MATCHED"
+    assert observation.pricing_selection == "ELIGIBLE"
+    assert observation.pricing_exact_identity_count == 2
+    assert observation.historical_alias_evidence == "OBSERVED"
+    assert _r5_validate_mutation(observation, {}, json_mode) == observation
+    for mutation in (
+        {"pricing_exact_identity_count": 0},
+        {"pricing_exact_identity_count": None},
+        {"pricing_selection": "NOT_EVALUATED"},
+        {"pricing_selection": "MISMATCH"},
+    ):
+        with pytest.raises(ValidationError):
+            _r5_validate_mutation(observation, mutation, json_mode)
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+def test_r7_compound_details_conflict_preserves_independent_catalog_state(json_mode: bool) -> None:
+    details = details_payload()
+    product = only_details_product(details)
+    product["ProductUrl"] = "not-a-product-link"
+    product["Manufacturer"] = {"Id": 42, "Name": "Wrong Maker"}
+    observation = run(make_request(), Supplier(details=details))
+    assert observation.outcome == "CONFLICT"
+    assert observation.catalog_identity == "MALFORMED"
+    assert "DETAILS_MANUFACTURER_MISMATCH" in observation.reasons
+    assert "CATALOG_IDENTITY_MALFORMED" not in observation.reasons
+    assert observation.selected_current_sku is None
+    assert _r5_validate_mutation(observation, {}, json_mode) == observation
+
+
+def test_r7_reason_population_classified_by_semantic_phase() -> None:
+    from circuit_ci.providers.digikey.models import (
+        _DETAILS_CONFLICT_REASONS,
+        _DETAILS_PARTIAL_REASONS,
+        _FAILURE_REASON_REQUIRED,
+        _LOCAL_HOLD_REASONS,
+        _PRICING_CONTEXT_REASONS,
+        _PRICING_SELECTION_REASONS,
+        _SELECTED_LIMITATION_REASONS,
+    )
+
+    classified = (
+        _DETAILS_CONFLICT_REASONS
+        | _DETAILS_PARTIAL_REASONS
+        | set().union(*_FAILURE_REASON_REQUIRED.values())
+        | _LOCAL_HOLD_REASONS
+        | _PRICING_CONTEXT_REASONS
+        | set().union(*_PRICING_SELECTION_REASONS.values())
+        | _SELECTED_LIMITATION_REASONS
+        | {"LOCALE_UNKNOWN", "LOCALE_MISMATCH"}
+    )
+    assert classified == set(get_args(DigikeyReasonCode))
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+@pytest.mark.parametrize("reason", ["PACKAGING_MISSING", "MPN_MISMATCH"])
+def test_r7_no_exact_identity_cannot_be_relabelled_as_selection_hold(
+    reason: str, json_mode: bool
+) -> None:
+    observation = run(
+        make_request(),
+        Supplier(
+            pricing=pricing_payload(
+                products=[pricing_product(ManufacturerProductNumber="Wrong-MPN")]
+            )
+        ),
+    )
+    assert observation.outcome == "MISMATCH"
+    assert observation.pricing_exact_identity_count == 0
+    with pytest.raises(ValidationError):
+        _r5_validate_mutation(
+            observation,
+            {"outcome": "HOLD", "pricing_selection": "HOLD", "reasons": [reason]},
+            json_mode,
+        )
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+@pytest.mark.parametrize("stage", ["pricing", "details"])
+def test_r7_locale_mismatch_requires_incompatible_locale(stage: str, json_mode: bool) -> None:
+    locale = {"Site": "CA", "Language": "en", "Currency": "CAD"}
+    pricing, details = pricing_payload(), details_payload()
+    if stage == "pricing":
+        pricing["SettingsUsed"]["SearchLocale"] = locale
+    else:
+        details["SearchLocaleUsed"] = locale
+    observation = run(make_request(), Supplier(pricing=pricing, details=details))
+    assert observation.outcome == "HOLD"
+    assert (
+        "LOCALE_MISMATCH" if stage == "pricing" else "DETAILS_LOCALE_MISMATCH"
+    ) in observation.reasons
+    assert _r5_validate_mutation(observation, {}, json_mode) == observation
+    with pytest.raises(ValidationError):
+        _r5_validate_mutation(
+            observation, {"region": "US", "language": "en", "currency": "USD"}, json_mode
+        )
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+def test_r7_missing_identity_and_missing_details_locale_remain_valid(json_mode: bool) -> None:
+    pricing = pricing_payload(products=[pricing_product(Manufacturer=None)])
+    observation = run(make_request(), Supplier(pricing=pricing))
+    assert observation.outcome == "HOLD"
+    assert observation.pricing_exact_identity_count == 0
+    assert "MANUFACTURER_MISSING" in observation.reasons
+    assert _r5_validate_mutation(observation, {}, json_mode) == observation
+
+    details = details_payload()
+    details.pop("SearchLocaleUsed")
+    observation = run(make_request(), Supplier(details=details))
+    assert observation.outcome == "HOLD"
+    assert "DETAILS_LOCALE_UNKNOWN" in observation.reasons
+    assert _r5_validate_mutation(observation, {}, json_mode) == observation

@@ -45,6 +45,7 @@ from .models import (
     DigikeyPriceBreakV1,
     DigikeyPriceTierV1,
     DigikeyPricingResponseV1,
+    DigikeyPricingSelection,
     DigikeyPricingVariationV1,
     DigikeyProductPricingV1,
     DigikeyQuotaEvidenceV1,
@@ -52,6 +53,7 @@ from .models import (
     DigikeySearchLocaleV1,
     DigikeySettingsUsedV1,
     parse_digikey_product_url,
+    selected_variant_outcome,
 )
 
 _SUPPORTED_LOCALE = ("US", "en", "USD")
@@ -61,7 +63,6 @@ _REQUESTED_FILTERS = DigikeyFilterSetV1(
 )
 _PRICE_LIMIT = 10
 _MAX_CATALOG_IDENTIFIER_LENGTH = 18
-_HOLD_REASONS = frozenset({"APPLIED_FILTER_CONFLICT", "COVERAGE_LIMITED", "COVERAGE_UNKNOWN"})
 
 
 class _RequiredObservationFields(TypedDict):
@@ -80,6 +81,8 @@ class _ObservationFields(_RequiredObservationFields, total=False):
     historical_sku_hint: str | None
     historical_alias_evidence: Literal["OBSERVED", "NOT_OBSERVED", "UNKNOWN"]
     historical_alias_population_inspected: bool
+    pricing_selection: DigikeyPricingSelection
+    pricing_exact_identity_count: int
     selected_current_sku: str | None
     details_requested_sku: str | None
     packaging_name: str | None
@@ -688,10 +691,11 @@ def _resolve_gap_validated(
         builder.coverage = "UNKNOWN"
         return builder.observe("HOLD", ("LOCALE_MISMATCH",))
 
-    if not pricing.ProductPricings and builder.coverage != "COMPLETE":
-        return builder.observe("HOLD", ("EMPTY_SEARCH",))
-
     selection = _select_variation(pricing, validated)
+    builder.fields["pricing_selection"] = selection.outcome
+    builder.fields["pricing_exact_identity_count"] = sum(
+        _exact_identity(product, validated) for product in pricing.ProductPricings
+    )
     alias_evidence = _alias_evidence(pricing, validated, selection.product)
     builder.fields["historical_alias_evidence"] = alias_evidence
     builder.fields["historical_alias_population_inspected"] = alias_evidence != "UNKNOWN"
@@ -855,14 +859,20 @@ def _resolve_gap_validated(
     datasheet_url = _https_url(_evidence_text(product.DatasheetUrl))
     if product.DatasheetUrl is not None and datasheet_url is None:
         builder.limitations.append("DATASHEET_URL_UNUSABLE")
+    # Complete all potentially failing semantic text normalization before
+    # publishing any final variant facts into the observation builder.
+    supplier_name = (
+        _evidence_text(variation.Supplier.Name) if variation.Supplier is not None else None
+    )
+    observed_manufacturer = _evidence_text(manufacturer_name)
+    observed_mpn = _evidence_text(product.ManufacturerProductNumber)
+    manufacturer_lead_weeks = _evidence_text(product.ManufacturerLeadWeeks)
     builder.fields["selected_current_sku"] = sku
     builder.fields["packaging_name"] = package_name
     builder.fields["packaging"] = "CUT_TAPE"
-    builder.fields["supplier_name"] = (
-        _evidence_text(variation.Supplier.Name) if variation.Supplier is not None else None
-    )
-    builder.fields["observed_manufacturer"] = _evidence_text(manufacturer_name)
-    builder.fields["observed_mpn"] = _evidence_text(product.ManufacturerProductNumber)
+    builder.fields["supplier_name"] = supplier_name
+    builder.fields["observed_manufacturer"] = observed_manufacturer
+    builder.fields["observed_mpn"] = observed_mpn
     builder.fields["marketplace"] = variation.MarketPlace
     builder.fields["tariff_active"] = variation.TariffActive
     builder.fields["available_quantity"] = variation.QuantityAvailableforPackageType
@@ -870,7 +880,7 @@ def _resolve_gap_validated(
     builder.fields["minimum_order_quantity"] = variation.MinimumOrderQuantity
     builder.fields["max_distribution_quantity"] = variation.MaxQuantityForDistribution
     builder.fields["standard_pricing"] = tiers
-    builder.fields["manufacturer_lead_weeks"] = _evidence_text(product.ManufacturerLeadWeeks)
+    builder.fields["manufacturer_lead_weeks"] = manufacturer_lead_weeks
     builder.fields["product_url"] = product_url
     builder.fields["datasheet_url"] = datasheet_url
     reasons = list(builder.reasons)
@@ -893,6 +903,4 @@ def _resolve_gap_validated(
         )
     )
     builder.reasons = _dedupe(reasons)
-    if _HOLD_REASONS.intersection(builder.reasons):
-        return builder.observe("HOLD")
-    return builder.observe("MATCHED")
+    return builder.observe(selected_variant_outcome(builder.coverage, applied))

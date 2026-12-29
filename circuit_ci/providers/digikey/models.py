@@ -558,6 +558,13 @@ DigikeyReasonCode = Literal[
     "ZERO_QUANTITY_AVAILABLE",
 ]
 
+# The pricing decision is distinct from the final outcome: a negative
+# decision can become HOLD for incomplete search evidence, and an eligible
+# decision can be followed by an operational or semantic failure.
+DigikeyPricingSelection = Literal[
+    "NOT_EVALUATED", "NO_MATCH", "MISMATCH", "AMBIGUOUS", "HOLD", "CONFLICT", "ELIGIBLE"
+]
+
 DigikeyDiagnosticReason = DigikeyReasonCode | Literal["OK"]
 
 DigikeyCoverageLimitation = Literal[
@@ -912,6 +919,113 @@ def _is_valid_product_number(value: str) -> bool:
     return True
 
 
+_PRICING_CONTEXT_REASONS = frozenset(
+    {
+        "APPLIED_FILTER_CONFLICT",
+        "APPLIED_FILTER_UNKNOWN",
+        "TARIFF_FILTER_UNKNOWN",
+        "COVERAGE_LIMITED",
+        "COVERAGE_UNKNOWN",
+    }
+)
+_SELECTED_LIMITATION_REASONS = frozenset(
+    {
+        "UNKNOWN_QUANTITY",
+        "ZERO_QUANTITY_AVAILABLE",
+        "UNKNOWN_MOQ",
+        "UNKNOWN_PRICE",
+        "UNKNOWN_DELIVERY",
+        "UNKNOWN_SHIPPING",
+        "UNKNOWN_LANDED_COST",
+        "UNKNOWN_ORDER_INCREMENT",
+    }
+)
+
+
+def selected_variant_outcome(
+    coverage: Literal["COMPLETE", "LIMITED", "UNKNOWN"], applied: DigikeyFilterSetV1
+) -> Literal["MATCHED", "HOLD"]:
+    """The fixed unfiltered query permits a selected match only without conflicts."""
+    if coverage != "COMPLETE" or any(
+        value is True
+        for value in (applied.is_in_stock, applied.exclude_marketplace, applied.exclude_tariff)
+    ):
+        return "HOLD"
+    return "MATCHED"
+
+
+_PRICING_MISMATCH_REASONS = frozenset(
+    {
+        "MANUFACTURER_MISMATCH",
+        "MPN_MISMATCH",
+        "PACKAGING_MISMATCH",
+        "REQUIRED_SKU_MISMATCH",
+    }
+)
+_PRICING_IDENTITY_REASONS = frozenset(
+    {
+        "MANUFACTURER_MISMATCH",
+        "MANUFACTURER_MISSING",
+        "MPN_MISMATCH",
+        "MPN_MISSING",
+    }
+)
+_PRICING_CONFLICT_REASONS = frozenset(
+    {
+        "MANUFACTURER_MISMATCH",
+        "MPN_MISMATCH",
+        "PACKAGING_MISMATCH",
+        "CATALOG_IDENTITY_MALFORMED",
+        "CATALOG_IDENTITY_MISMATCH",
+    }
+)
+_PRICING_SELECTION_REASONS: dict[DigikeyPricingSelection, frozenset[str]] = {
+    "NOT_EVALUATED": frozenset(),
+    "NO_MATCH": frozenset({"EMPTY_SEARCH"}),
+    "MISMATCH": _PRICING_MISMATCH_REASONS | _PRICING_IDENTITY_REASONS,
+    "AMBIGUOUS": frozenset({"MULTIPLE_ELIGIBLE_VARIATIONS"}),
+    "HOLD": _PRICING_IDENTITY_REASONS
+    | frozenset(
+        {
+            "PACKAGING_MISMATCH",
+            "PACKAGING_MISSING",
+            "CURRENT_SKU_MISSING",
+            "INVALID_SKU",
+            "REQUIRED_SKU_MISMATCH",
+            "NO_ELIGIBLE_VARIATION",
+        }
+    ),
+    "CONFLICT": _PRICING_CONFLICT_REASONS,
+    "ELIGIBLE": frozenset(),
+}
+_DETAILS_CONFLICT_REASONS = frozenset(
+    {
+        "DETAILS_MANUFACTURER_MISMATCH",
+        "DETAILS_MPN_MISMATCH",
+        "DETAILS_PACKAGE_DISAGREEMENT",
+        "SKU_DISAGREEMENT",
+        "DETAILS_SKU_AMBIGUOUS",
+        "CATALOG_IDENTITY_MISMATCH",
+    }
+)
+_DETAILS_PARTIAL_REASONS = frozenset(
+    {
+        "DETAILS_LOCALE_MISMATCH",
+        "DETAILS_LOCALE_UNKNOWN",
+        "CATALOG_IDENTITY_MALFORMED",
+        "CATALOG_IDENTITY_UNKNOWN",
+        "LIFECYCLE_CONFLICT",
+    }
+)
+_LOCAL_HOLD_REASONS = frozenset(
+    {
+        "PACKAGING_UNSUPPORTED",
+        "INVALID_IDENTIFIER",
+        "REQUEST_BUDGET_EXHAUSTED",
+    }
+)
+
+
 class DigikeyObservationV1(StrictStateModel):
     """Observed supplier information for one gap; not a procurement verdict.
 
@@ -933,6 +1047,8 @@ class DigikeyObservationV1(StrictStateModel):
     historical_sku_hint: ExactIdentifier | None = None
     historical_alias_evidence: Literal["OBSERVED", "NOT_OBSERVED", "UNKNOWN"] = "UNKNOWN"
     historical_alias_population_inspected: bool = False
+    pricing_selection: DigikeyPricingSelection = "NOT_EVALUATED"
+    pricing_exact_identity_count: Annotated[int, Field(ge=0, le=10)] | None = None
     selected_current_sku: ExactIdentifier | None = None
     details_requested_sku: ExactIdentifier | None = None
     packaging_name: NonblankText | None = None
@@ -1089,6 +1205,7 @@ class DigikeyObservationV1(StrictStateModel):
         history = self._validate_attempt_history()
         self._require_stage_evidence(history.completed)
         self._require_terminal_consistency(history)
+        self._require_resolution_semantics(history)
         quota_ops = {evidence.operation for evidence in self.quota_evidence}
 
         if self.coverage == "COMPLETE" and {
@@ -1137,8 +1254,6 @@ class DigikeyObservationV1(StrictStateModel):
             }:
                 raise ValueError("failure outcomes require attempted endpoint provenance")
             self._require_failure_evidence(quota_ops)
-        elif self.outcome in {"AMBIGUOUS", "CONFLICT"}:
-            self._require_selection_failure(quota_ops)
         return self
 
     def _validate_attempt_history(self) -> _AttemptHistory:
@@ -1245,9 +1360,11 @@ class DigikeyObservationV1(StrictStateModel):
         ):
             raise ValueError("alias evidence requires an inspected applicable alias population")
         if self.historical_alias_population_inspected and (
-            self.historical_sku_hint is None or "EMPTY_SEARCH" in self.reasons
+            self.historical_sku_hint is None
+            or not self.pricing_exact_identity_count
+            or (self.pricing_selection != "ELIGIBLE" and self.pricing_exact_identity_count != 1)
         ):
-            raise ValueError("alias inspection requires a hint and nonempty applicable search")
+            raise ValueError("alias inspection requires an applicable exact-identity population")
         if "PRODUCT_DETAILS" in self.endpoint_provenance and self.details_requested_sku is None:
             raise ValueError("details attempt requires a pricing-selected candidate SKU")
         if self.details_requested_sku is not None and (
@@ -1314,17 +1431,17 @@ class DigikeyObservationV1(StrictStateModel):
             raise ValueError("details facts require a validated details payload")
         if (has_variant or has_lifecycle) and self.catalog_identity != "CONFIRMED":
             raise ValueError("selected details facts require confirmed catalog identity")
-        if has_variant and (
-            self.selected_current_sku is None
-            or self.selected_current_sku != self.details_requested_sku
-        ):
-            raise ValueError("selected variant facts require the pricing-selected details SKU")
-        if self.catalog_identity == "CONFIRMED" and {
-            "CATALOG_IDENTITY_MISMATCH",
-            "CATALOG_IDENTITY_MALFORMED",
-            "CATALOG_IDENTITY_UNKNOWN",
-        }.intersection(self.reasons):
-            raise ValueError("confirmed catalog identity contradicts catalog failure reason")
+        if has_variant:
+            self._require_selected_identity()
+        # Pricing conflicts may report a malformed/mismatched candidate URL
+        # without a details catalog evaluation. After details validation the
+        # meaning is different: each asserted catalog reason must agree with
+        # the actual evaluated catalog state, even for a partial conclusion.
+        if details:
+            for state in ("MISMATCH", "MALFORMED", "UNKNOWN"):
+                if f"CATALOG_IDENTITY_{state}" in self.reasons and self.catalog_identity != state:
+                    raise ValueError("catalog reason contradicts evaluated catalog identity")
+
         if (
             self.outcome in {"MATCHED", "NO_MATCH", "MISMATCH", "AMBIGUOUS", "CONFLICT"}
             and not pricing
@@ -1365,8 +1482,16 @@ class DigikeyObservationV1(StrictStateModel):
             and last.operation != "OAUTH2_TOKEN"
             and not history.last_was_retry
         )
-        unfinished = "PRODUCT_DETAILS" not in history.completed
-        can_continue = unfinished and (last.payload_validated or ordinary_401)
+        # A completed pricing search is not necessarily an unfinished
+        # resolution. Only an eligible, retained candidate requires details.
+        # Before pricing succeeds, OAuth success or an ordinary 401 can still
+        # require the pricing request/retry.
+        need_product = "PRODUCT_PRICING" not in history.completed or (
+            "PRODUCT_DETAILS" not in history.completed
+            and self.pricing_selection == "ELIGIBLE"
+            and self.details_requested_sku is not None
+        )
+        can_continue = need_product and (last.payload_validated or ordinary_401)
         if self.outcome == "QUOTA_EXHAUSTED":
             if not can_continue or not history.quota_latched:
                 raise ValueError("local exhaustion requires a reachable latched-quota refusal")
@@ -1421,6 +1546,263 @@ class DigikeyObservationV1(StrictStateModel):
         elif result not in self.reasons:
             raise ValueError("terminal reason must match the actual failed attempt")
 
+    def _require_selected_identity(self) -> None:
+        """Selected variant facts have identical prerequisites for all outcomes."""
+        if self.outcome not in {"MATCHED", "HOLD"}:
+            raise ValueError("only completed variant normalization can carry selected facts")
+        if (
+            self.selected_current_sku is None
+            or self.selected_current_sku != self.details_requested_sku
+            or self.requested_packaging != "CUT_TAPE"
+            or self.packaging != "CUT_TAPE"
+            or self.packaging_name not in _CUT_TAPE_NAMES
+            or self.observed_manufacturer != self.manufacturer
+            or self.observed_mpn != self.mpn
+            or (self.region, self.language, self.currency) != _SUPPORTED_LOCALE
+        ):
+            raise ValueError(
+                "selected variant requires exact supplier identity and supported packaging/locale"
+            )
+        if self._lifecycle_contradiction():
+            raise ValueError("selected variant cannot retain contradictory lifecycle facts")
+
+    def _require_resolution_semantics(self, history: _AttemptHistory) -> None:
+        """Check semantic progress, separately from the ordered wire protocol.
+
+        Each branch admits only the reasons emitted at that decision point.
+        Pricing context can survive later failures, but cannot itself establish
+        a selection, details conflict, or completed variant. The explicit
+        pricing decision and exact-identity population are produced by the
+        selection step, not inferred from the final outcome.
+        """
+        reasons = set(self.reasons)
+        semantic = reasons - _PRICING_CONTEXT_REASONS
+        pricing = "PRODUCT_PRICING" in history.completed
+        details = "PRODUCT_DETAILS" in history.completed
+        selection = self.pricing_selection
+        count = self.pricing_exact_identity_count
+        candidate = self.details_requested_sku is not None
+        selected = self.selected_current_sku is not None
+
+        if self.uncovered_qty and self.requested_packaging != "CUT_TAPE":
+            if (
+                self.outcome != "HOLD"
+                or reasons != {"PACKAGING_UNSUPPORTED"}
+                or self.attempt_history
+            ):
+                raise ValueError("unsupported packaging must stop before supplier work")
+        elif "PACKAGING_UNSUPPORTED" in reasons:
+            raise ValueError("supported or unnecessary request cannot claim unsupported packaging")
+
+        if selection == "NOT_EVALUATED":
+            if count is not None or candidate or self.historical_alias_population_inspected:
+                raise ValueError("unevaluated pricing cannot claim evaluated product evidence")
+        elif not pricing or count is None:
+            raise ValueError("pricing selection requires validated pricing and identity population")
+        if selection == "NO_MATCH" and count != 0:
+            raise ValueError("empty pricing result cannot contain an exact identity")
+        if selection in {"ELIGIBLE", "AMBIGUOUS"} and not count:
+            raise ValueError("eligible selection requires an exact identity")
+        if selection != "NOT_EVALUATED":
+            self._require_pricing_context_consistency(selected=selected)
+            if "PRICING_LOCALE_UNUSABLE" in self.coverage_limitations or (
+                not details and (self.region, self.language, self.currency) != _SUPPORTED_LOCALE
+            ):
+                raise ValueError("pricing selection requires supported pricing locale")
+        if candidate and selection != "ELIGIBLE":
+            raise ValueError("only eligible pricing can establish a details candidate")
+        if (
+            candidate
+            and ({"EMPTY_SEARCH"} | _PRICING_MISMATCH_REASONS | _PRICING_IDENTITY_REASONS)
+            & semantic
+        ):
+            raise ValueError("candidate contradicts terminal pricing rejection")
+        if self.historical_alias_population_inspected and not count:
+            raise ValueError(
+                "alias evidence cannot originate in an inapplicable product population"
+            )
+
+        if not self.attempt_history:
+            if self.outcome == "HOLD" and not reasons <= _LOCAL_HOLD_REASONS:
+                raise ValueError("no-wire hold requires a local refusal reason")
+            if self.outcome in _FAILURE_OUTCOMES and (
+                len(reasons) != 1 or not reasons <= _FAILURE_REASON_REQUIRED[self.outcome]
+            ):
+                raise ValueError("local failure cannot retain supplier reasons")
+            return
+
+        # Wire failures and local refusals have exactly one reason category;
+        # previously established pricing limitations are independent context.
+        refusal = self.outcome == "HOLD" and "REQUEST_BUDGET_EXHAUSTED" in semantic
+        if self.outcome in _FAILURE_OUTCOMES or refusal:
+            allowed = (
+                {"REQUEST_BUDGET_EXHAUSTED"} if refusal else _FAILURE_REASON_REQUIRED[self.outcome]
+            )
+            if len(semantic) != 1 or not semantic <= allowed:
+                raise ValueError(
+                    "failure must retain only its actual terminal reason and pricing context"
+                )
+            if selected:
+                raise ValueError("failure cannot retain completed variant normalization")
+            if pricing:
+                last = self.attempt_history[-1]
+                semantic_pricing_failure = (
+                    last.operation == "PRODUCT_PRICING"
+                    and last.payload_validated
+                    and self.outcome == "INVALID_RESPONSE"
+                    and not candidate
+                    and selection in {"NOT_EVALUATED", "ELIGIBLE"}
+                )
+                if not semantic_pricing_failure and (selection != "ELIGIBLE" or not candidate):
+                    raise ValueError(
+                        "failure after pricing evaluation requires an eligible continuation"
+                    )
+            if details:
+                if self.outcome != "INVALID_RESPONSE" or self.http_status != 200:
+                    raise ValueError("validated details can end only in a semantic failure")
+                if self._lifecycle_contradiction():
+                    raise ValueError(
+                        "semantic invalid response cannot skip a prior lifecycle conflict"
+                    )
+            return
+
+        if selection == "NOT_EVALUATED":
+            if self.outcome == "NOT_NEEDED":
+                return
+            if (
+                not pricing
+                or details
+                or self.outcome != "HOLD"
+                or semantic not in ({"LOCALE_UNKNOWN"}, {"LOCALE_MISMATCH"})
+            ):
+                raise ValueError("unevaluated pricing permits only a locale hold")
+            self._require_locale_hold(details=False)
+            return
+
+        if selection != "ELIGIBLE":
+            if candidate or details:
+                raise ValueError("terminal pricing selection cannot continue to details")
+            allowed_selection = _PRICING_SELECTION_REASONS[selection]
+            if not semantic <= allowed_selection or (
+                not semantic and not (selection == "HOLD" and "COVERAGE_LIMITED" in reasons)
+            ):
+                raise ValueError("pricing decision and semantic reasons disagree")
+            if selection == "MISMATCH":
+                if not semantic & _PRICING_MISMATCH_REASONS:
+                    raise ValueError("pricing mismatch needs an incompatibility")
+                if count and semantic & _PRICING_IDENTITY_REASONS:
+                    raise ValueError("exact products cannot establish a terminal identity mismatch")
+                if not count and semantic & {"PACKAGING_MISMATCH", "REQUIRED_SKU_MISMATCH"}:
+                    raise ValueError("variation mismatch requires an exact product")
+            if (
+                selection == "HOLD"
+                and not count
+                and (
+                    not semantic & {"MANUFACTURER_MISSING", "MPN_MISSING"}
+                    or not semantic <= _PRICING_IDENTITY_REASONS
+                )
+            ):
+                raise ValueError(
+                    "unselected hold without exact products requires missing identity evidence"
+                )
+            expected: DigikeyOutcome = selection
+            if selection in {"NO_MATCH", "MISMATCH"} and (
+                self.coverage != "COMPLETE" or not self._filters_known_and_matching()
+            ):
+                expected = "HOLD"
+            if self.outcome != expected:
+                raise ValueError("outcome contradicts terminal pricing decision")
+            return
+
+        if not candidate or not details:
+            raise ValueError("eligible semantic conclusion requires validated candidate details")
+        if selected:
+            if not semantic <= _SELECTED_LIMITATION_REASONS:
+                raise ValueError("selected variant cannot carry a preceding rejection reason")
+            expected = selected_variant_outcome(self.coverage, self.applied_filters)
+            if self.outcome != expected:
+                raise ValueError("selected outcome disagrees with coverage and filter limitations")
+            return
+
+        # Valid details payload, but selection has not completed. Distinguish
+        # cross-endpoint conflicts from the single semantic hold decision.
+        locale_hold = bool(semantic & {"DETAILS_LOCALE_UNKNOWN", "DETAILS_LOCALE_MISMATCH"})
+        if locale_hold:
+            self._require_locale_hold(details=True)
+        elif (
+            self.region,
+            self.language,
+            self.currency,
+        ) != _SUPPORTED_LOCALE or "DETAILS_LOCALE_UNUSABLE" in self.coverage_limitations:
+            raise ValueError("details semantic evaluation requires supported details locale")
+        has_lifecycle = any(getattr(self, name) is not None for name in _DETAILS_LIFECYCLE_FIELDS)
+        if has_lifecycle and semantic != {"LIFECYCLE_CONFLICT"}:
+            raise ValueError(
+                "details rejected before lifecycle evaluation cannot carry lifecycle facts"
+            )
+        if self.outcome == "CONFLICT":
+            if not semantic or not semantic <= _DETAILS_CONFLICT_REASONS:
+                raise ValueError("details conflict requires applicable identity reasons")
+            if self.catalog_identity == "MISMATCH" and "CATALOG_IDENTITY_MISMATCH" not in semantic:
+                raise ValueError("catalog mismatch must remain explicit in details conflict")
+        elif self.outcome == "HOLD":
+            if len(semantic) != 1 or not semantic <= _DETAILS_PARTIAL_REASONS:
+                raise ValueError("partial details hold requires its semantic stopping reason")
+            if "LIFECYCLE_CONFLICT" in semantic and (
+                self.catalog_identity != "CONFIRMED" or not self._lifecycle_contradiction()
+            ):
+                raise ValueError("lifecycle conflict requires contradictory lifecycle facts")
+            if semantic & {"DETAILS_LOCALE_UNKNOWN", "DETAILS_LOCALE_MISMATCH"} and (
+                self.catalog_identity != "UNKNOWN" or self.product_url is not None
+            ):
+                raise ValueError("details locale refusal precedes catalog evaluation")
+        else:
+            raise ValueError("unselected details cannot establish a selected or negative outcome")
+
+    def _require_locale_hold(self, *, details: bool) -> None:
+        """Locale mismatch is distinct from the absence of locale evidence."""
+        missing = any(value is None for value in (self.region, self.language, self.currency))
+        locale = (self.region, self.language, self.currency)
+        limitation = "DETAILS_LOCALE_UNUSABLE" if details else "PRICING_LOCALE_UNUSABLE"
+        mismatch = "DETAILS_LOCALE_MISMATCH" if details else "LOCALE_MISMATCH"
+        if limitation not in self.coverage_limitations:
+            raise ValueError("locale refusal must retain its unusable-locale limitation")
+        if mismatch in self.reasons and (missing or locale == _SUPPORTED_LOCALE):
+            raise ValueError("locale mismatch requires a known incompatible locale")
+        # Missing details locale can preserve the previous pricing locale;
+        # only pricing has no earlier product response to fall back on.
+        if not details and (
+            self.coverage != "UNKNOWN" or ("LOCALE_UNKNOWN" in self.reasons and not missing)
+        ):
+            raise ValueError("pricing locale refusal must retain unknown coverage/locale")
+
+    def _require_pricing_context_consistency(self, *, selected: bool) -> None:
+        """After selection, pricing context is determined by observed filters/coverage."""
+        reasons = set(self.reasons)
+        expected = {
+            "APPLIED_FILTER_CONFLICT": self._filters_conflict(),
+            "APPLIED_FILTER_UNKNOWN": (
+                self.applied_filters.is_in_stock is None
+                or self.applied_filters.exclude_marketplace is None
+            ),
+            "TARIFF_FILTER_UNKNOWN": (
+                self.applied_filters.exclude_tariff is None
+                or (selected and self.tariff_active is None)
+            ),
+            "COVERAGE_UNKNOWN": self.coverage == "UNKNOWN",
+        }
+        for reason, applies in expected.items():
+            if (reason in reasons) != applies:
+                raise ValueError("pricing context reason disagrees with observed evidence")
+        # Selection can independently signal incomplete variation evidence
+        # when the returned count is complete but variation data are absent.
+        if (self.coverage == "LIMITED") != ("COVERAGE_LIMITED" in reasons) and not (
+            self.pricing_selection == "HOLD"
+            and "COVERAGE_LIMITED" in reasons
+            and not (reasons - _PRICING_CONTEXT_REASONS)
+        ):
+            raise ValueError("coverage reason disagrees with pricing coverage")
+
     def _require_failure_evidence(self, quota_ops: set[DigikeyEndpoint]) -> None:
         status = self.http_status
         if {"LIVE_ACCESS_NOT_ENABLED", "UNSAFE_WIRE_LOGGING"}.intersection(
@@ -1441,56 +1823,6 @@ class DigikeyObservationV1(StrictStateModel):
         all_failure_reasons = set().union(*_FAILURE_REASON_REQUIRED.values())
         if (all_failure_reasons & set(self.reasons)) - _FAILURE_REASON_REQUIRED[self.outcome]:
             raise ValueError("failure reasons contradict the outcome")
-
-    def _require_selection_failure(self, quota_ops: set[DigikeyEndpoint]) -> None:
-        if "PRODUCT_PRICING" not in quota_ops:
-            raise ValueError("selection failure requires pricing response evidence")
-        context_reasons = {
-            "APPLIED_FILTER_CONFLICT",
-            "APPLIED_FILTER_UNKNOWN",
-            "TARIFF_FILTER_UNKNOWN",
-            "COVERAGE_LIMITED",
-            "COVERAGE_UNKNOWN",
-        }
-        reasons = set(self.reasons)
-        if self.outcome == "AMBIGUOUS":
-            if "MULTIPLE_ELIGIBLE_VARIATIONS" not in reasons or reasons - (
-                context_reasons | {"MULTIPLE_ELIGIBLE_VARIATIONS"}
-            ):
-                raise ValueError("ambiguous selection requires multiple eligible variations")
-            if "PRODUCT_DETAILS" in self.endpoint_provenance:
-                raise ValueError("ambiguous pricing selection cannot request details")
-            return
-        pricing_conflicts = {
-            "MANUFACTURER_MISMATCH",
-            "MPN_MISMATCH",
-            "PACKAGING_MISMATCH",
-            "CATALOG_IDENTITY_MALFORMED",
-            "CATALOG_IDENTITY_MISMATCH",
-        }
-        details_conflicts = {
-            "DETAILS_MANUFACTURER_MISMATCH",
-            "DETAILS_MPN_MISMATCH",
-            "DETAILS_PACKAGE_DISAGREEMENT",
-            "SKU_DISAGREEMENT",
-            "DETAILS_SKU_AMBIGUOUS",
-            "CATALOG_IDENTITY_MISMATCH",
-        }
-        allowed = (
-            details_conflicts
-            if "PRODUCT_DETAILS" in self.endpoint_provenance
-            else pricing_conflicts
-        )
-        if not reasons & allowed or reasons - (allowed | context_reasons):
-            raise ValueError("conflict requires applicable conflict reasons")
-        if "PRODUCT_DETAILS" in self.endpoint_provenance and "PRODUCT_DETAILS" not in quota_ops:
-            raise ValueError("cross-endpoint conflict requires details response evidence")
-        if (
-            self.catalog_identity == "CONFIRMED"
-            and self.selected_current_sku is not None
-            and self.details_requested_sku == self.selected_current_sku
-        ):
-            raise ValueError("conflict cannot retain a confirmed selected claim")
 
     def _filters_conflict(self) -> bool:
         pairs = (
@@ -1556,26 +1888,6 @@ class DigikeyObservationV1(StrictStateModel):
     def _require_matched_evidence(self) -> None:
         if self.uncovered_qty <= 0:
             raise ValueError("MATCHED requires a positive uncovered quantity")
-        if self.requested_packaging != "CUT_TAPE":
-            raise ValueError("MATCHED requires requested cut-tape packaging")
-        if self.packaging != "CUT_TAPE" or self.packaging_name not in _CUT_TAPE_NAMES:
-            raise ValueError("MATCHED requires normalized cut-tape packaging")
-        if self.observed_manufacturer != self.manufacturer:
-            raise ValueError("MATCHED requires the exact requested manufacturer")
-        if self.observed_mpn != self.mpn:
-            raise ValueError("MATCHED requires the exact requested MPN")
-        if (
-            self.selected_current_sku is None
-            or self.details_requested_sku != self.selected_current_sku
-        ):
-            raise ValueError("MATCHED requires one confirmed current SKU")
-        if (
-            self.required_current_sku is not None
-            and self.required_current_sku != self.selected_current_sku
-        ):
-            raise ValueError("MATCHED must honor an explicitly required current SKU")
-        if (self.region, self.language, self.currency) != _SUPPORTED_LOCALE:
-            raise ValueError("MATCHED requires the supported US/en/USD locale")
         if self.coverage != "COMPLETE":
             raise ValueError("MATCHED requires complete search coverage")
         if {

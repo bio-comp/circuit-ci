@@ -563,27 +563,57 @@ same terminal response. Endpoint-specific not-found reasons identify that
 actual failed operation, including when OAuth refresh follows a details 401.
 Local refusals preserve prior evidence without inventing a response status.
 
-Fact availability follows the validated payload stages. No-wire observations
-retain request identity and hints but cannot claim supplier facts. Validated
-pricing can establish coverage, applied filters, locale and a candidate for
-details; a failed details acquisition retains that earlier evidence without
-claiming details facts. Historical alias state requires an inspected applicable
-alias population (recorded by `historical_alias_population_inspected`); an
-empty search cannot claim alias presence or absence. A valid details payload
-may establish partial catalog or lifecycle evidence before final variant
-normalization. Selected quantity, price and other variant facts require the
-confirmed catalog and selected SKU. A confirmed catalog cannot carry a
-contradictory catalog failure reason. Definitive negatives and selection
-failures require validated pricing evidence, and cross-endpoint conflicts
-require validated details evidence. Unresolved and partial outcomes retain
-independent facts rather than forcing a match or a definitive negative.
+Fact availability follows semantic resolution as well as validated payload
+stages. No-wire observations retain request identity and hints but cannot
+claim supplier facts. Unsupported requested packaging stops before supplier
+work (a zero gap remains NOT_NEEDED). The adapter records `pricing_selection`
+and `pricing_exact_identity_count` at the completed pricing selection step,
+separately from the final normalized outcome. The count describes exact
+manufacturer/MPN identities on the consumed page, not the entire supplier
+catalog; it is unknown before selection. A selection HOLD with no exact
+identities must reflect missing identity evidence, not an evaluated package
+variation. Locale refusals distinguish known incompatible locale from
+missing locale evidence; missing details locale may retain earlier pricing
+locale fields, with an explicit details-locale limitation. A completed empty, mismatched,
+ambiguous or conflicting selection does not require details. A negative
+selection becomes HOLD when coverage or filter evidence is insufficient for
+an exhaustive conclusion. Only an eligible retained candidate requires a
+later details operation; a local quota or budget refusal cannot replace an
+already completed pricing conclusion even if the final response exhausts
+quota. A failed continuation keeps its candidate and applicable pricing
+limitations without claiming details facts or a fabricated HTTP response.
+
+Historical alias state requires an inspected exact-identity population
+(recorded by `historical_alias_population_inspected`); no exact product means
+no attributed alias evidence. A selected product may be one of several exact
+products, while inspection without an eligible selected product requires
+one exact identity. Exact-product packaging mismatch can retain genuine alias
+evidence; the alias never changes the required current SKU.
+
+A valid details payload may establish independent catalog or lifecycle
+evidence before final variant normalization. Cross-endpoint conflicts precede
+lifecycle evaluation; each explicit details catalog reason must agree with
+its evaluated state, while compound conflicts need not include a separate
+reason for every partial fact. Lifecycle contradiction stops normalization.
+All selected facts, including a selected HOLD, require exact requested
+manufacturer/MPN, supported cut-tape packaging and locale, confirmed catalog,
+and the pricing-selected details SKU (including any required SKU). Variant
+facts are committed together only after potentially failing semantic text
+and price normalization succeeds. Completed variant observations admit only
+pricing context and applicable informational limitations; earlier semantic
+rejection or operational failure reasons are incompatible. The same
+coverage/filter decision determines MATCHED versus selected HOLD during
+construction and ingress. Earlier pricing limitations can remain alongside
+the actual later terminal failure; unrelated terminal reasons cannot.
 
 Both Python mapping and JSON ingestion enforce the same attempt and
-fact-stage contract. This pre-integration extension of the v1 observation
-adds `attempt_history` and `historical_alias_population_inspected`.
-Earlier records with endpoint/response evidence but no attempt history are
-rejected rather than guessing historical status, result, or order; regenerate
-them from the original authorized synthetic or supplier evidence. The
+semantic-decision contract. These pre-integration extensions of the v1
+observation add `attempt_history`, `historical_alias_population_inspected`,
+`pricing_selection` and `pricing_exact_identity_count`. Older records with
+supplier-response evidence but insufficient attempt or completed selection
+evidence are rejected rather than guessing historical status, result, order
+or exact-identity population; regenerate them from the original authorized
+synthetic or supplier evidence. The
 projection is a consistency check, not proof of authentic supplier responses:
 a caller can still supply a coherent unauthenticated record. Offline and
 not-needed records require no attempts. A failed current attempt preserves
