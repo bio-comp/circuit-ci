@@ -1005,10 +1005,9 @@ _DETAILS_SKU_CARDINALITY_REASONS = frozenset(
 _DETAILS_CONFLICT_REASONS = _DETAILS_SKU_CARDINALITY_REASONS | frozenset(
     {"DETAILS_MANUFACTURER_MISMATCH", "DETAILS_MPN_MISMATCH", "CATALOG_IDENTITY_MISMATCH"}
 )
-_DETAILS_PARTIAL_REASONS = frozenset(
+_DETAILS_LOCALE_REASONS = frozenset({"DETAILS_LOCALE_MISMATCH", "DETAILS_LOCALE_UNKNOWN"})
+_DETAILS_PARTIAL_REASONS = _DETAILS_LOCALE_REASONS | frozenset(
     {
-        "DETAILS_LOCALE_MISMATCH",
-        "DETAILS_LOCALE_UNKNOWN",
         "CATALOG_IDENTITY_MALFORMED",
         "CATALOG_IDENTITY_UNKNOWN",
         "LIFECYCLE_CONFLICT",
@@ -1198,14 +1197,7 @@ class DigikeyObservationV1(StrictStateModel):
         self._require_resolution_semantics(history)
         quota_ops = {evidence.operation for evidence in self.quota_evidence}
 
-        if {"PRICING_TRUNCATED", "PRICING_COUNT_UNKNOWN"} <= set(self.coverage_limitations):
-            raise ValueError("reported pricing count cannot be both known and unknown")
-        if self.coverage == "COMPLETE" and {
-            "PRICING_TRUNCATED",
-            "PRICING_COUNT_UNKNOWN",
-            "PRICING_LOCALE_UNUSABLE",
-        }.intersection(self.coverage_limitations):
-            raise ValueError("complete coverage contradicts coverage limitations")
+        self._require_pricing_coverage_consistency()
 
         if self.selected_current_sku is not None and not _is_valid_product_number(
             self.selected_current_sku
@@ -1247,6 +1239,30 @@ class DigikeyObservationV1(StrictStateModel):
                 raise ValueError("failure outcomes require attempted endpoint provenance")
             self._require_failure_evidence(quota_ops)
         return self
+
+    def _require_pricing_coverage_consistency(self) -> None:
+        """Bind count limitations to coverage at the completed pricing-selection stage."""
+        limitations = set(self.coverage_limitations)
+        count_limitations = limitations & {"PRICING_TRUNCATED", "PRICING_COUNT_UNKNOWN"}
+        if self.pricing_selection != "NOT_EVALUATED":
+            expected = {
+                "COMPLETE": set(),
+                "LIMITED": {"PRICING_TRUNCATED"},
+                "UNKNOWN": {"PRICING_COUNT_UNKNOWN"},
+            }[self.coverage]
+            if count_limitations != expected:
+                raise ValueError(
+                    "evaluated pricing coverage contradicts reported count limitations"
+                )
+        else:
+            # Before selection, semantic failure or unusable locale may leave
+            # coverage unknown despite a known count, or before count evidence.
+            if len(count_limitations) > 1:
+                raise ValueError("reported pricing count cannot be both known and unknown")
+            if self.coverage == "COMPLETE" and count_limitations:
+                raise ValueError("complete coverage contradicts coverage limitations")
+        if self.coverage == "COMPLETE" and "PRICING_LOCALE_UNUSABLE" in limitations:
+            raise ValueError("complete coverage contradicts unusable pricing locale")
 
     def _require_informational_reason_consistency(self) -> None:
         """Selected observations must disclose each applicable missing or zero fact."""
@@ -1440,6 +1456,21 @@ class DigikeyObservationV1(StrictStateModel):
             or "DATASHEET_URL_UNUSABLE" in self.coverage_limitations
         ):
             raise ValueError("details facts require a validated details payload")
+        # A details-locale refusal is terminal before catalog, lifecycle or
+        # variant normalization. The reverse relation is checked by
+        # _require_locale_hold at its semantic decision.
+        if "DETAILS_LOCALE_UNUSABLE" in self.coverage_limitations:
+            if self.outcome != "HOLD" or not _DETAILS_LOCALE_REASONS.intersection(self.reasons):
+                raise ValueError("details locale limitation requires an applicable locale hold")
+            if (
+                has_catalog
+                or has_lifecycle
+                or has_variant
+                or {"PRODUCT_URL_UNUSABLE", "DATASHEET_URL_UNUSABLE"}.intersection(
+                    self.coverage_limitations
+                )
+            ):
+                raise ValueError("details locale refusal precedes later details evaluation")
         if (has_variant or has_lifecycle) and self.catalog_identity != "CONFIRMED":
             raise ValueError("selected details facts require confirmed catalog identity")
         if has_variant:
@@ -1747,14 +1778,14 @@ class DigikeyObservationV1(StrictStateModel):
 
         # Valid details payload, but selection has not completed. Distinguish
         # cross-endpoint conflicts from the single semantic hold decision.
-        locale_hold = bool(semantic & {"DETAILS_LOCALE_UNKNOWN", "DETAILS_LOCALE_MISMATCH"})
+        locale_hold = bool(semantic & _DETAILS_LOCALE_REASONS)
         if locale_hold:
             self._require_locale_hold(details=True)
         elif (
             self.region,
             self.language,
             self.currency,
-        ) != _SUPPORTED_LOCALE or "DETAILS_LOCALE_UNUSABLE" in self.coverage_limitations:
+        ) != _SUPPORTED_LOCALE:
             raise ValueError("details semantic evaluation requires supported details locale")
         has_lifecycle = any(getattr(self, name) is not None for name in _DETAILS_LIFECYCLE_FIELDS)
         if has_lifecycle and semantic != {"LIFECYCLE_CONFLICT"}:
@@ -1775,10 +1806,6 @@ class DigikeyObservationV1(StrictStateModel):
                 self.catalog_identity != "CONFIRMED" or not self._lifecycle_contradiction()
             ):
                 raise ValueError("lifecycle conflict requires contradictory lifecycle facts")
-            if semantic & {"DETAILS_LOCALE_UNKNOWN", "DETAILS_LOCALE_MISMATCH"} and (
-                self.catalog_identity != "UNKNOWN" or self.product_url is not None
-            ):
-                raise ValueError("details locale refusal precedes catalog evaluation")
         else:
             raise ValueError("unselected details cannot establish a selected or negative outcome")
 

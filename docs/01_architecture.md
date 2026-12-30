@@ -576,17 +576,26 @@ variation. Pricing CONFLICT requires a SKU-selection basis (an exact identity
 or an explicitly required SKU); a REQUIRED_SKU_MISMATCH requires an explicit
 SKU requirement. NO_ELIGIBLE_VARIATION is a fallback, not a companion to a
 specific variation-rejection reason. Multiple specific rejections may coexist.
-The one consumed pricing page cannot establish both PRICING_TRUNCATED
-(known count) and PRICING_COUNT_UNKNOWN. Independent limitations, such as
-unusable pricing locale, may still make overall coverage unknown despite
-known truncation. Missing variation data is distinct from pagination coverage.
-Locale refusals distinguish known incompatible locale from missing locale
-evidence: a complete incompatible details locale cannot be classified as
-unknown; a partially missing locale remains unknown, and completely absent
-details locale may retain the supported earlier pricing locale with an explicit
-details-locale limitation. A completed empty, mismatched, ambiguous or
-conflicting selection does not require details. A negative
-selection becomes HOLD when coverage or filter evidence is insufficient for
+With evaluated pricing selection and a supported pricing locale, COMPLETE
+coverage requires neither PRICING_TRUNCATED nor PRICING_COUNT_UNKNOWN,
+LIMITED requires only PRICING_TRUNCATED, and UNKNOWN requires only
+PRICING_COUNT_UNKNOWN, among these two count limitations. This applies
+whether or not a variant was ultimately selected, including failed
+continuations. Before selection, semantic failures or unusable pricing locale
+may leave coverage unknown without count evidence or despite known truncation;
+the two count limitations cannot coexist at any stage. Missing variation data
+is distinct from pagination coverage.
+DETAILS_LOCALE_UNUSABLE requires an applicable terminal details-locale HOLD
+decision, which in turn requires that limitation. Such a refusal precedes
+selected variant, catalog and lifecycle evidence, including later product or
+datasheet URL evaluation. Locale refusals distinguish known incompatible locale
+from missing locale evidence: a complete incompatible details locale cannot
+be classified as unknown; a partially missing locale remains unknown, and
+completely absent details locale may retain the supported earlier pricing locale
+with an explicit details-locale limitation. Selected HOLD observations due to
+pricing coverage or filter limitations remain valid. A completed empty,
+mismatched, ambiguous or conflicting selection does not require details. A
+negative selection becomes HOLD when coverage or filter evidence is insufficient for
 an exhaustive conclusion. Only an eligible retained candidate requires a
 later details operation; a local quota or budget refusal cannot replace an
 already completed pricing conclusion even if the final response exhausts

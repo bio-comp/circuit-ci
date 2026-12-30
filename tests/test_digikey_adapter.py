@@ -2794,3 +2794,268 @@ def test_r8_selected_informational_reason_required(
         _r5_validate_mutation(
             observation, {"reasons": [r for r in observation.reasons if r != reason]}, json_mode
         )
+
+
+# R9: reconcile the observed count flags with the evaluated pricing decision
+# and bind a details-locale refusal to its actual stopping stage.
+@pytest.mark.parametrize("json_mode", [False, True])
+@pytest.mark.parametrize("selected", [False, True])
+@pytest.mark.parametrize(
+    ("coverage", "required_flags"),
+    [
+        ("COMPLETE", ()),
+        ("LIMITED", ("PRICING_TRUNCATED",)),
+        ("UNKNOWN", ("PRICING_COUNT_UNKNOWN",)),
+    ],
+)
+@pytest.mark.parametrize(
+    "proposed_flags",
+    [
+        (),
+        ("PRICING_TRUNCATED",),
+        ("PRICING_COUNT_UNKNOWN",),
+        ("PRICING_TRUNCATED", "PRICING_COUNT_UNKNOWN"),
+    ],
+)
+def test_r9_evaluated_pricing_count_limitation_matrix(
+    coverage: str,
+    required_flags: tuple[str, ...],
+    proposed_flags: tuple[str, ...],
+    selected: bool,
+    json_mode: bool,
+) -> None:
+    pricing = pricing_payload(
+        products=[pricing_product()] if selected else [],
+        products_count=int(selected) if coverage == "COMPLETE" else 5,
+    )
+    if coverage == "UNKNOWN":
+        del pricing["ProductsCount"]
+    observation = run(make_request(), Supplier(pricing=pricing))
+    assert observation.coverage == coverage
+    assert observation.pricing_selection == ("ELIGIBLE" if selected else "NO_MATCH")
+    assert observation.selected_current_sku == (SKU if selected else None)
+    assert observation.outcome == (
+        ("MATCHED" if selected else "NO_MATCH") if coverage == "COMPLETE" else "HOLD"
+    )
+    count_flags = {"PRICING_TRUNCATED", "PRICING_COUNT_UNKNOWN"}
+    assert set(observation.coverage_limitations) & count_flags == set(required_flags)
+    assert _r5_validate_mutation(observation, {}, json_mode) == observation
+    mutation = {
+        "coverage_limitations": [
+            *(flag for flag in observation.coverage_limitations if flag not in count_flags),
+            *proposed_flags,
+        ]
+    }
+    if proposed_flags == required_flags:
+        assert _r5_validate_mutation(observation, mutation, json_mode) == observation
+    else:
+        with pytest.raises(ValidationError):
+            _r5_validate_mutation(observation, mutation, json_mode)
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+@pytest.mark.parametrize("condition", ["truncated", "unknown_count", "filter_conflict"])
+def test_r9_selected_hold_cannot_claim_details_locale_refusal(
+    condition: str, json_mode: bool
+) -> None:
+    if condition == "truncated":
+        pricing = pricing_payload(products_count=3)
+    elif condition == "unknown_count":
+        pricing = pricing_payload()
+        del pricing["ProductsCount"]
+    else:
+        pricing = pricing_payload(filters={"IsInStock": True, "ExcludeMarketplace": False})
+    observation = run(make_request(), Supplier(pricing=pricing))
+    assert observation.outcome == "HOLD"
+    assert observation.selected_current_sku == SKU
+    assert observation.catalog_identity == "CONFIRMED"
+    assert (observation.region, observation.language, observation.currency) == ("US", "en", "USD")
+    assert "DETAILS_LOCALE_UNUSABLE" not in observation.coverage_limitations
+    assert _r5_validate_mutation(observation, {}, json_mode) == observation
+    with pytest.raises(ValidationError):
+        _r5_validate_mutation(
+            observation,
+            {
+                "coverage_limitations": [
+                    *observation.coverage_limitations,
+                    "DETAILS_LOCALE_UNUSABLE",
+                ]
+            },
+            json_mode,
+        )
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+@pytest.mark.parametrize(
+    ("locale", "reason", "expected_locale"),
+    [
+        (
+            {"Site": "CA", "Language": "en", "Currency": "CAD"},
+            "DETAILS_LOCALE_MISMATCH",
+            ("CA", "en", "CAD"),
+        ),
+        (
+            {"Site": "CA", "Language": "en"},
+            "DETAILS_LOCALE_UNKNOWN",
+            ("CA", "en", None),
+        ),
+        (_OMIT, "DETAILS_LOCALE_UNKNOWN", ("US", "en", "USD")),
+    ],
+)
+def test_r9_details_locale_hold_is_terminal(
+    locale: object,
+    reason: str,
+    expected_locale: tuple[str | None, str | None, str | None],
+    json_mode: bool,
+) -> None:
+    observation = run(
+        make_request(),
+        Supplier(pricing=pricing_payload(products_count=3), details=details_payload(locale=locale)),
+    )
+    assert observation.outcome == "HOLD"
+    assert reason in observation.reasons
+    assert observation.details_requested_sku == SKU
+    assert observation.selected_current_sku is None
+    assert observation.catalog_identity == "UNKNOWN"
+    assert observation.lifecycle_status is None
+    assert observation.coverage == "LIMITED"
+    assert (observation.region, observation.language, observation.currency) == expected_locale
+    assert set(observation.coverage_limitations) == {
+        "NO_PAGINATION",
+        "PRICING_TRUNCATED",
+        "DETAILS_LOCALE_UNUSABLE",
+    }
+    assert _r5_validate_mutation(observation, {}, json_mode) == observation
+    without_locale = [
+        flag for flag in observation.coverage_limitations if flag != "DETAILS_LOCALE_UNUSABLE"
+    ]
+    for mutation in (
+        {"coverage_limitations": without_locale},
+        {"catalog_identity": "MALFORMED"},
+        {"lifecycle_status": "Active"},
+        {"selected_current_sku": SKU},
+        {
+            "coverage_limitations": [
+                *observation.coverage_limitations,
+                "DATASHEET_URL_UNUSABLE",
+            ]
+        },
+    ):
+        with pytest.raises(ValidationError):
+            _r5_validate_mutation(observation, mutation, json_mode)
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+def test_r9_details_semantic_failure_cannot_claim_prior_locale_refusal(json_mode: bool) -> None:
+    details = details_payload()
+    only_details_variation(details)["StandardPricing"] = [
+        price_tier(1, "1"),
+        price_tier(1, "2"),
+    ]
+    observation = run(
+        make_request(), Supplier(pricing=pricing_payload(products_count=3), details=details)
+    )
+    assert observation.outcome == "INVALID_RESPONSE"
+    assert observation.catalog_identity == "CONFIRMED"
+    assert observation.coverage == "LIMITED"
+    assert "PRICING_TRUNCATED" in observation.coverage_limitations
+    assert _r5_validate_mutation(observation, {}, json_mode) == observation
+    with pytest.raises(ValidationError):
+        _r5_validate_mutation(
+            observation,
+            {
+                "coverage_limitations": [
+                    *observation.coverage_limitations,
+                    "DETAILS_LOCALE_UNUSABLE",
+                ]
+            },
+            json_mode,
+        )
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+def test_r9_unevaluated_pricing_coverage_exceptions(json_mode: bool) -> None:
+    # Before selection, either an inconsistent count or unusable locale can
+    # explain UNKNOWN coverage without a missing supplier result count.
+    contradiction = run(make_request(), Supplier(pricing=pricing_payload(products_count=0)))
+    assert contradiction.outcome == "INVALID_RESPONSE"
+    assert contradiction.pricing_selection == "NOT_EVALUATED"
+    assert contradiction.coverage == "UNKNOWN"
+    assert contradiction.coverage_limitations == ["NO_PAGINATION"]
+    assert _r5_validate_mutation(contradiction, {}, json_mode) == contradiction
+
+    truncated = run(
+        make_request(), Supplier(pricing=pricing_payload(products_count=5, locale=None))
+    )
+    assert truncated.outcome == "HOLD"
+    assert truncated.pricing_selection == "NOT_EVALUATED"
+    assert truncated.coverage == "UNKNOWN"
+    assert set(truncated.coverage_limitations) == {
+        "NO_PAGINATION",
+        "PRICING_TRUNCATED",
+        "PRICING_LOCALE_UNUSABLE",
+    }
+    assert _r5_validate_mutation(truncated, {}, json_mode) == truncated
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+def test_r9_missing_variation_is_not_missing_count(json_mode: bool) -> None:
+    pricing = pricing_payload(products=[pricing_product(ProductVariations=None)])
+    observation = run(make_request(), Supplier(pricing=pricing))
+    assert observation.outcome == "HOLD"
+    assert observation.pricing_selection == "HOLD"
+    assert observation.coverage == "COMPLETE"
+    assert "COVERAGE_LIMITED" in observation.reasons
+    assert observation.coverage_limitations == ["NO_PAGINATION"]
+    assert _r5_validate_mutation(observation, {}, json_mode) == observation
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+@pytest.mark.parametrize("unknown_count", [False, True])
+def test_r9_failed_continuation_retains_evaluated_pricing_count(
+    unknown_count: bool, json_mode: bool
+) -> None:
+    pricing = pricing_payload(products_count=3)
+    if unknown_count:
+        del pricing["ProductsCount"]
+    response = json_response(pricing)
+    response.headers["X-RateLimit-Remaining"] = "0"
+    supplier = Supplier(pricing=response)
+    observation = run(make_request(), supplier)
+    expected = "PRICING_COUNT_UNKNOWN" if unknown_count else "PRICING_TRUNCATED"
+    assert observation.outcome == "QUOTA_EXHAUSTED"
+    assert observation.pricing_selection == "ELIGIBLE"
+    assert observation.details_requested_sku == SKU
+    assert observation.selected_current_sku is None
+    assert supplier.count("/productdetails") == 0
+    assert expected in observation.coverage_limitations
+    assert _r5_validate_mutation(observation, {}, json_mode) == observation
+    with pytest.raises(ValidationError):
+        _r5_validate_mutation(
+            observation,
+            {
+                "coverage_limitations": [
+                    flag for flag in observation.coverage_limitations if flag != expected
+                ]
+            },
+            json_mode,
+        )
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+def test_r9_details_locale_hold_cannot_claim_later_catalog_url_evaluation(json_mode: bool) -> None:
+    observation = run(make_request(), Supplier(details=details_payload(locale=None)))
+    assert observation.outcome == "HOLD"
+    assert "DETAILS_LOCALE_UNKNOWN" in observation.reasons
+    assert observation.catalog_identity == "UNKNOWN"
+    with pytest.raises(ValidationError):
+        _r5_validate_mutation(
+            observation,
+            {
+                "coverage_limitations": [
+                    *observation.coverage_limitations,
+                    "PRODUCT_URL_UNUSABLE",
+                ]
+            },
+            json_mode,
+        )
