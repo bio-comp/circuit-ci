@@ -18,7 +18,7 @@ from circuit_ci.core.sourcing import (
 )
 
 from .adapter import resolve_gap
-from .client import DigikeyClient
+from .client import DigikeyClient, DigikeyInvalidIdentifier, validate_product_number
 from .models import DigikeyGapRequestV1, DigikeyObservationV1, _reject_duplicate_pairs
 
 ExecutionMode = Literal["MOCK", "OFFLINE"]
@@ -142,6 +142,47 @@ def _quota_latched(observation: DigikeyObservationV1) -> bool:
     )
 
 
+def _authorization_blocked(observation: DigikeyObservationV1) -> bool:
+    # A terminal 401 can also end in a local budget/quota refusal, with its
+    # original outcome retained. An earlier, recovered 401 is not terminal.
+    return bool(
+        observation.attempt_history
+        and observation.attempt_history[-1].result in ("UNAUTHORIZED", "FORBIDDEN")
+    )
+
+
+def _require_reachable_observation(
+    observation: DigikeyObservationV1, *, quota_latched: bool
+) -> None:
+    # Each eligible adapter call starts with pricing for the exact bound MPN.
+    # The qualified client checks the identifier before checking even a
+    # pre-existing quota latch. Details candidates are already validated by
+    # the adapter and the observation's stage/identity contract.
+    try:
+        validate_product_number(observation.mpn)
+    except DigikeyInvalidIdentifier:
+        if (
+            observation.outcome != "HOLD"
+            or observation.reasons != ["INVALID_IDENTIFIER"]
+            or observation.attempt_history
+        ):
+            raise ValueError(
+                "invalid pricing identifier requires local identifier refusal"
+            ) from None
+        return
+    if "INVALID_IDENTIFIER" in observation.reasons:
+        raise ValueError("valid pricing identifier cannot claim local identifier refusal")
+    if quota_latched and (observation.attempt_history or observation.outcome != "QUOTA_EXHAUSTED"):
+        raise ValueError("later observation contradicts latched supplier quota")
+    # Unlike client quota/token state, the adapter's per-requirement budget
+    # is always fresh. The qualified observation validator checks applicable
+    # exhaustion against stage history once any actual attempts exist.
+    if not observation.attempt_history and "REQUEST_BUDGET_EXHAUSTED" in observation.reasons:
+        raise ValueError("fresh per-requirement budget cannot be exhausted before attempts")
+    if observation.transport_mode == "MOCK" and "LIVE_ACCESS_NOT_ENABLED" in observation.reasons:
+        raise ValueError("mock transport cannot claim live access is disabled")
+
+
 def _require_observation_binding(
     observation: DigikeyObservationV1,
     supplier_request: DigikeyGapRequestV1,
@@ -209,19 +250,9 @@ class DigikeyInventorySourcingReportV1(StrictStateModel):
                 raise ValueError("supplier request differs from gap and sourcing intent")
             observation = line.observation
             _require_observation_binding(observation, expected, self.request.execution_mode)
-            if quota_latched and (
-                observation.attempt_history
-                or (
-                    observation.outcome != "QUOTA_EXHAUSTED"
-                    and not (
-                        observation.outcome == "HOLD"
-                        and observation.reasons == ["INVALID_IDENTIFIER"]
-                    )
-                )
-            ):
-                raise ValueError("later observation contradicts latched supplier quota")
+            _require_reachable_observation(observation, quota_latched=quota_latched)
             quota_latched = quota_latched or _quota_latched(observation)
-            authorization_blocked = observation.outcome in ("UNAUTHORIZED", "FORBIDDEN")
+            authorization_blocked = _authorization_blocked(observation)
         return self
 
     @classmethod
@@ -288,7 +319,7 @@ def resolve_inventory_gaps(
         assert client is not None
         supplier_request = dispatches[gap.requirement.requirement_id]
         observation = resolve_gap(supplier_request, client)
-        authorization_blocked = observation.outcome in ("UNAUTHORIZED", "FORBIDDEN")
+        authorization_blocked = _authorization_blocked(observation)
         lines.append(
             DigikeyInventorySourcingLineV1(
                 gap=gap,

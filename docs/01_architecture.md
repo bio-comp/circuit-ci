@@ -857,9 +857,12 @@ missing client and authorization-blocked requirements retain explicit
 `AUTHORIZATION_BLOCKED` reasons without supplier observations. Each remaining
 eligible positive gap invokes the existing adapter once, using the same
 client. Its quota latch prevents subsequent wire requests, while its
-per-gap failure evidence is retained. A terminal UNAUTHORIZED or FORBIDDEN
-outcome stops all later eligible dispatches in this invocation. Independent
-nonterminal failures do not delete other observations.
+per-gap failure evidence is retained. The final validated attempt's
+UNAUTHORIZED or FORBIDDEN result stops all later eligible dispatches in this
+invocation, including when an unresolved 401 ends in a local request-budget or
+quota refusal. The original outcome and evidence are preserved; a recovered
+401 does not block later dispatches. Independent nonterminal failures do not
+delete other observations.
 
 The closed `DigikeyInventorySourcingReportV1` retains the validated request,
 client availability, complete sorted `lines` (gap plus either exact bound
@@ -867,8 +870,15 @@ supplier request and complete observation or explicit not-attempted reason),
 and permanently false `live_procurement_qualified` and
 `physical_fit="UNVERIFIED"`. Its validator binds all gaps to recomputed
 allocation, all requests to intent, all observations to requests and transport
-mode, and subsequent lines to preceding authorization/quota evidence. It
-checks consistency, not authenticity or physical truth. A catalog match
+mode, and subsequent lines to preceding authorization/quota evidence. The
+same terminal authorization transition governs both execution and verification.
+The report reuses the client's pricing-identifier validation: a locally invalid
+MPN requires an unattempted `INVALID_IDENTIFIER` hold, even after quota is
+latched; a valid MPN cannot claim that refusal. Each per-requirement request
+budget starts fresh, so budget exhaustion requires attempt evidence, whereas a
+caller-owned MOCK client can already have latched quota at entry. A MOCK
+client cannot claim `LIVE_ACCESS_NOT_ENABLED`. It checks consistency, not
+authenticity or physical truth. A catalog match
 does not establish the required physical revision. Repeated observations of
 one variant are not independent supplier allocations and are not aggregated.
 
