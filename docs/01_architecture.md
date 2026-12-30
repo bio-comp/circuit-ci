@@ -870,15 +870,28 @@ supplier request and complete observation or explicit not-attempted reason),
 and permanently false `live_procurement_qualified` and
 `physical_fit="UNVERIFIED"`. Its validator binds all gaps to recomputed
 allocation, all requests to intent, all observations to requests and transport
-mode, and subsequent lines to preceding authorization/quota evidence. The
+mode, and subsequent lines to preceding shared-client evidence. The
 same terminal authorization transition governs both execution and verification.
 The report reuses the client's pricing-identifier validation: a locally invalid
 MPN requires an unattempted `INVALID_IDENTIFIER` hold, even after quota is
 latched; a valid MPN cannot claim that refusal. Each per-requirement request
 budget starts fresh, so budget exhaustion requires attempt evidence, whereas a
-caller-owned MOCK client can already have latched quota at entry. A MOCK
-client cannot claim `LIVE_ACCESS_NOT_ENABLED`. It checks consistency, not
-authenticity or physical truth. A catalog match
+caller-owned MOCK client can already have latched quota at entry. Initial
+quota is unknown; invalid identifiers do not resolve that uncertainty. Any
+other valid-identifier path passes the initial quota check unless it explicitly
+reports local quota exhaustion. Once unlatched state is established, a later
+quota refusal requires an observed latch (HTTP 429 or zero remaining quota,
+including on a successful response). Missing quota headers do not latch it.
+
+A cached token is initially possible and may expire at any time; observation
+timestamps cannot establish token expiry. Failed OAuth acquisition or exhausted
+applicable request budget excludes usable token reuse until reacquisition. An
+actual attempted transport failure need not close the client; a local
+`TRANSPORT_UNAVAILABLE` refusal before an attempt establishes irreversible
+closure, including when a previous stage succeeded. Later valid identifiers
+cannot produce wire evidence after closure, but logging refusal still precedes
+the closed-client check. A MOCK client cannot claim `LIVE_ACCESS_NOT_ENABLED`.
+These are internal consistency constraints, not authenticity or physical truth. A catalog match
 does not establish the required physical revision. Repeated observations of
 one variant are not independent supplier allocations and are not aggregated.
 

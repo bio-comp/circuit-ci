@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from typing import Literal, Self
 
 from pydantic import field_validator, model_validator
@@ -151,36 +152,91 @@ def _authorization_blocked(observation: DigikeyObservationV1) -> bool:
     )
 
 
-def _require_reachable_observation(
-    observation: DigikeyObservationV1, *, quota_latched: bool
-) -> None:
-    # Each eligible adapter call starts with pricing for the exact bound MPN.
-    # The qualified client checks the identifier before checking even a
-    # pre-existing quota latch. Details candidates are already validated by
-    # the adapter and the observation's stage/identity contract.
-    try:
-        validate_product_number(observation.mpn)
-    except DigikeyInvalidIdentifier:
+@dataclass
+class _SharedClientEvidence:
+    """Facts established by a report prefix, not inspection of the actual client.
+
+    Initial quota and cached-token state are unknown. A previously usable
+    token can expire, so possibility (not guaranteed availability) is enough
+    to admit reuse. Closure is recorded only when local refusal establishes it.
+    """
+
+    quota: Literal["UNKNOWN", "UNLATCHED", "LATCHED"] = "UNKNOWN"
+    token_may_be_available: bool = True
+    closed: bool = False
+
+    def observe(self, observation: DigikeyObservationV1) -> None:
+        # Pricing always checks the exact MPN before even a pre-existing quota
+        # latch. An invalid identifier reveals nothing about shared state.
+        history = observation.attempt_history
+        try:
+            validate_product_number(observation.mpn)
+        except DigikeyInvalidIdentifier:
+            if (
+                observation.outcome != "HOLD"
+                or observation.reasons != ["INVALID_IDENTIFIER"]
+                or history
+            ):
+                raise ValueError(
+                    "invalid pricing identifier requires local identifier refusal"
+                ) from None
+            return
+        if "INVALID_IDENTIFIER" in observation.reasons:
+            raise ValueError("valid pricing identifier cannot claim local identifier refusal")
+        if self.quota == "LATCHED" and (history or observation.outcome != "QUOTA_EXHAUSTED"):
+            raise ValueError("later observation contradicts latched supplier quota")
+        if not history and observation.outcome == "QUOTA_EXHAUSTED":
+            if self.quota == "UNLATCHED":
+                raise ValueError("quota exhaustion requires an initial or observed latch")
+            self.quota = "LATCHED"
+            return
+
+        # Every other valid-identifier path passed the initial quota check.
+        # Only a recorded response can latch it subsequently, not the absence
+        # of headers, an attempted transport failure, or a local refusal.
+        self.quota = "LATCHED" if _quota_latched(observation) else "UNLATCHED"
+        budget_exhausted = "REQUEST_BUDGET_EXHAUSTED" in observation.reasons
+        if not history and budget_exhausted:
+            raise ValueError("fresh per-requirement budget cannot be exhausted before attempts")
         if (
-            observation.outcome != "HOLD"
-            or observation.reasons != ["INVALID_IDENTIFIER"]
-            or observation.attempt_history
+            observation.transport_mode == "MOCK"
+            and "LIVE_ACCESS_NOT_ENABLED" in observation.reasons
         ):
-            raise ValueError(
-                "invalid pricing identifier requires local identifier refusal"
-            ) from None
-        return
-    if "INVALID_IDENTIFIER" in observation.reasons:
-        raise ValueError("valid pricing identifier cannot claim local identifier refusal")
-    if quota_latched and (observation.attempt_history or observation.outcome != "QUOTA_EXHAUSTED"):
-        raise ValueError("later observation contradicts latched supplier quota")
-    # Unlike client quota/token state, the adapter's per-requirement budget
-    # is always fresh. The qualified observation validator checks applicable
-    # exhaustion against stage history once any actual attempts exist.
-    if not observation.attempt_history and "REQUEST_BUDGET_EXHAUSTED" in observation.reasons:
-        raise ValueError("fresh per-requirement budget cannot be exhausted before attempts")
-    if observation.transport_mode == "MOCK" and "LIVE_ACCESS_NOT_ENABLED" in observation.reasons:
-        raise ValueError("mock transport cannot claim live access is disabled")
+            raise ValueError("mock transport cannot claim live access is disabled")
+
+        # _send checks logging before _get_http, which refuses a closed client
+        # before appending any attempt. The logging refusal can therefore also
+        # occur after closure. Actual attempted transport errors do not prove it.
+        if self.closed and (
+            history
+            or observation.outcome != "UNAVAILABLE"
+            or not {"TRANSPORT_UNAVAILABLE", "UNSAFE_WIRE_LOGGING"}.intersection(
+                observation.reasons
+            )
+        ):
+            raise ValueError("later observation contradicts established client closure")
+        local_transport_refusal = (
+            observation.outcome == "UNAVAILABLE"
+            and "TRANSPORT_UNAVAILABLE" in observation.reasons
+            and observation.http_status is None
+            and (not history or history[-1].result != "TRANSPORT_UNAVAILABLE")
+        )
+
+        if history:
+            # The accepted per-observation validator already checks refresh and
+            # retry ordering. Only the first attempt needs a cross-line token
+            # precondition. Failed acquisition leaves no usable cached token
+            # under the monotonic-clock contract, including expiry or refresh.
+            if history[0].operation != "OAUTH2_TOKEN" and not self.token_may_be_available:
+                raise ValueError("product attempt requires token reacquisition after prior refusal")
+            last = history[-1]
+            self.token_may_be_available = last.operation != "OAUTH2_TOKEN" or last.payload_validated
+        # A budget refusal comes from expired/unavailable token acquisition or
+        # exhausted retry after invalidation. Neither can leave a usable token.
+        # A terminal 401/403 is independently handled by authorization stopping.
+        if budget_exhausted or local_transport_refusal:
+            self.token_may_be_available = False
+        self.closed = self.closed or local_transport_refusal
 
 
 def _require_observation_binding(
@@ -234,7 +290,7 @@ class DigikeyInventorySourcingReportV1(StrictStateModel):
         if len(self.lines) != len(plan):
             raise ValueError("report must cover exactly the declared requirements")
         authorization_blocked = False
-        quota_latched = False
+        client_evidence = _SharedClientEvidence()
         for line, (gap, intent) in zip(self.lines, plan, strict=True):
             if line.gap != gap:
                 raise ValueError("report gap differs from deterministic batch allocation")
@@ -250,8 +306,7 @@ class DigikeyInventorySourcingReportV1(StrictStateModel):
                 raise ValueError("supplier request differs from gap and sourcing intent")
             observation = line.observation
             _require_observation_binding(observation, expected, self.request.execution_mode)
-            _require_reachable_observation(observation, quota_latched=quota_latched)
-            quota_latched = quota_latched or _quota_latched(observation)
+            client_evidence.observe(observation)
             authorization_blocked = _authorization_blocked(observation)
         return self
 

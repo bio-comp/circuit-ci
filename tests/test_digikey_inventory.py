@@ -1007,3 +1007,350 @@ def test_r1_unsafe_wire_logging_is_reachable_local_refusal(ingress, mode, caplog
     ]
     assert all(not line.observation.attempt_history for line in report.lines[1:])
     assert _r1_validate(report, _r1_dump(report, ingress), ingress) == report
+
+
+# R2 grafts independently obtained, reachable observations with exact binding.
+def _r2_reject_graft(report, donor, ingress):
+    line = _r1_dump(donor.lines[2], ingress)
+    assert donor.lines[2].supplier_request == report.lines[2].supplier_request
+    _r1_verify_observation(line["observation"], ingress)
+    forged = _r1_dump(report, ingress)
+    forged["lines"][2] = line
+    with pytest.raises(ValueError):
+        _r1_validate(report, forged, ingress)
+
+
+def _r2_quota_donor():
+    report, _ = run(supplier=Supplier(pricing=httpx2.Response(429)))
+    assert report.lines[2].observation.outcome == "QUOTA_EXHAUSTED"
+    assert not report.lines[2].observation.attempt_history
+    return report
+
+
+@pytest.mark.parametrize("ingress", ["python", "json"])
+@pytest.mark.parametrize(
+    "headers", [{"X-RateLimit-Remaining": "17", "X-BurstLimit-Remaining": "4"}, {}]
+)
+def test_r2_unexplained_quota_after_match(ingress, headers):
+    supplier = Supplier(
+        details=httpx2.Response(200, text=encode(details_payload()), headers=headers)
+    )
+    report, supplier = run(supplier=supplier)
+    first = report.lines[1].observation
+    assert first.outcome == "MATCHED"
+    assert all(attempt.result == "OK" for attempt in first.attempt_history)
+    assert first.quota_evidence[-1].rate_remaining == (17 if headers else None)
+    assert first.quota_evidence[-1].burst_remaining == (4 if headers else None)
+    assert supplier.count("/productdetails") == 2
+    _r2_reject_graft(report, _r2_quota_donor(), ingress)
+
+
+@pytest.mark.parametrize("ingress", ["python", "json"])
+@pytest.mark.parametrize("header", ["X-RateLimit-Remaining", "X-BurstLimit-Remaining"])
+def test_r2_terminal_success_can_latch_quota(ingress, header):
+    supplier = Supplier(
+        details=httpx2.Response(200, text=encode(details_payload()), headers={header: "0"})
+    )
+    report, supplier = run(supplier=supplier)
+    assert report.lines[1].observation.outcome == "MATCHED"
+    assert report.lines[2].observation.outcome == "QUOTA_EXHAUSTED"
+    assert not report.lines[2].observation.attempt_history
+    assert [p.rsplit("/", 1)[-1] for p in supplier.paths] == ["token", "pricing", "productdetails"]
+    assert _r1_validate(report, _r1_dump(report, ingress), ingress) == report
+
+
+@pytest.mark.parametrize("ingress", ["python", "json"])
+@pytest.mark.parametrize("invalid_first", [False, True])
+@pytest.mark.parametrize("closed", [False, True])
+def test_r2_initial_latch_is_unknown_until_valid_identifier(ingress, invalid_first, closed):
+    supplier = Supplier(pricing=httpx2.Response(429))
+    with DigikeyClient(settings(), transport=httpx2.MockTransport(supplier)) as client:
+        digikey.resolve_inventory_gaps(request(), client)
+        if closed:
+            client.close()
+        report = digikey.resolve_inventory_gaps(
+            request(_r1_invalid_request(first=True) if invalid_first else None), client
+        )
+    assert supplier.count("/token") == 1 and supplier.count("/pricing") == 1
+    assert report.lines[1].observation.reasons == (
+        ["INVALID_IDENTIFIER"] if invalid_first else ["QUOTA_EXHAUSTED"]
+    )
+    assert report.lines[2].observation.outcome == "QUOTA_EXHAUSTED"
+    assert all(not line.observation.attempt_history for line in report.lines[1:])
+    assert _r1_validate(report, _r1_dump(report, ingress), ingress) == report
+
+
+@pytest.mark.parametrize("ingress", ["python", "json"])
+def test_r2_invalid_first_does_not_establish_token_or_quota(ingress):
+    report, supplier = run(_r1_invalid_request(first=True))
+    assert report.lines[1].observation.reasons == ["INVALID_IDENTIFIER"]
+    assert report.lines[2].observation.outcome == "MATCHED"
+    assert [p.rsplit("/", 1)[-1] for p in supplier.paths] == ["token", "pricing", "productdetails"]
+    assert _r1_validate(report, _r1_dump(report, ingress), ingress) == report
+
+
+@pytest.mark.parametrize("ingress", ["python", "json"])
+def test_r2_local_logging_refusal_excludes_latched_quota(ingress, caplog):
+    donor = _r2_quota_donor()
+    with caplog.at_level(logging.DEBUG, logger="httpcore2.connection"):
+        report, supplier = run()
+    assert not supplier.requests
+    assert report.lines[1].observation.reasons == ["UNSAFE_WIRE_LOGGING"]
+    assert not report.lines[1].observation.attempt_history
+    _r2_reject_graft(report, donor, ingress)
+
+
+@pytest.mark.parametrize("ingress", ["python", "json"])
+@pytest.mark.parametrize(
+    "failure", ["http", "transport", "invalid-payload", "refresh-http", "expired-http"]
+)
+def test_r2_failed_oauth_requires_reacquisition(ingress, failure):
+    now = 0.0
+    supplier = Supplier()
+    fail_token = 2 if failure in ("refresh-http", "expired-http") else 1
+
+    def respond(call):
+        response = supplier(call)
+        if call.url.path.endswith("/token") and supplier.count("/token") == fail_token:
+            if failure == "transport":
+                raise httpx2.ConnectError("synthetic connection refusal")
+            if failure == "invalid-payload":
+                return httpx2.Response(200, json={})
+            return httpx2.Response(503)
+        if (
+            failure == "refresh-http"
+            and call.url.path.endswith("/pricing")
+            and supplier.count("/pricing") == 1
+        ):
+            return httpx2.Response(401)
+        return response
+
+    with DigikeyClient(
+        settings(), transport=httpx2.MockTransport(respond), clock=lambda: now
+    ) as client:
+        if failure == "expired-http":
+            warmed = digikey.resolve_inventory_gaps(request(), client)
+            assert warmed.lines[2].observation.outcome == "MATCHED"
+            now += 301
+        report = digikey.resolve_inventory_gaps(request(), client)
+    first, second = (line.observation for line in report.lines[1:])
+    assert first.attempt_history[-1].operation == "OAUTH2_TOKEN"
+    assert not first.attempt_history[-1].payload_validated
+    assert second.outcome == "MATCHED"
+    assert [a.operation for a in second.attempt_history] == [
+        "OAUTH2_TOKEN",
+        "PRODUCT_PRICING",
+        "PRODUCT_DETAILS",
+    ]
+    assert supplier.count("/token") == fail_token + 1
+    assert _r1_validate(report, _r1_dump(report, ingress), ingress) == report
+    cached, _ = run()
+    assert [a.operation for a in cached.lines[2].observation.attempt_history] == [
+        "PRODUCT_PRICING",
+        "PRODUCT_DETAILS",
+    ]
+    _r2_reject_graft(report, cached, ingress)
+
+
+@pytest.mark.parametrize("ingress", ["python", "json"])
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("expire", [False, True])
+def test_r2_cached_token_or_expiry_and_reacquisition(ingress, warm, expire):
+    now = 0.0
+    supplier = Supplier()
+    advance_after = 3 if warm else 1
+
+    def respond(call):
+        nonlocal now
+        result = supplier(call)
+        if (
+            expire
+            and call.url.path.endswith("/productdetails")
+            and supplier.count("/productdetails") == advance_after
+        ):
+            now += 301
+        return result
+
+    with DigikeyClient(
+        settings(), transport=httpx2.MockTransport(respond), clock=lambda: now
+    ) as client:
+        if warm:
+            digikey.resolve_inventory_gaps(request(), client)
+        report = digikey.resolve_inventory_gaps(request(), client)
+    assert all(line.observation.outcome == "MATCHED" for line in report.lines[1:])
+    assert [a.operation for a in report.lines[1].observation.attempt_history] == (
+        ([] if warm else ["OAUTH2_TOKEN"]) + ["PRODUCT_PRICING", "PRODUCT_DETAILS"]
+    )
+    assert [a.operation for a in report.lines[2].observation.attempt_history] == (
+        (["OAUTH2_TOKEN"] if expire else []) + ["PRODUCT_PRICING", "PRODUCT_DETAILS"]
+    )
+    assert supplier.count("/token") == 1 + expire
+    assert _r1_validate(report, _r1_dump(report, ingress), ingress) == report
+
+
+@pytest.mark.parametrize("ingress", ["python", "json"])
+@pytest.mark.parametrize("closure", ["initial", "after-pricing"])
+def test_r2_closed_client_cannot_resume(ingress, closure):
+    supplier = Supplier()
+
+    def diagnose(event):
+        if (
+            closure == "after-pricing"
+            and event.operation == "PRODUCT_PRICING"
+            and event.reason_code == "OK"
+        ):
+            client.close()
+
+    with DigikeyClient(
+        settings(), transport=httpx2.MockTransport(supplier), diagnostics=diagnose
+    ) as client:
+        if closure == "initial":
+            client.close()
+        report = digikey.resolve_inventory_gaps(request(), client)
+    assert [line.observation.outcome for line in report.lines[1:]] == ["UNAVAILABLE", "UNAVAILABLE"]
+    assert all("TRANSPORT_UNAVAILABLE" in line.observation.reasons for line in report.lines[1:])
+    assert not report.lines[2].observation.attempt_history
+    assert [p.rsplit("/", 1)[-1] for p in supplier.paths] == (
+        [] if closure == "initial" else ["token", "pricing"]
+    )
+    assert _r1_validate(report, _r1_dump(report, ingress), ingress) == report
+    cached, _ = run()
+    _r2_reject_graft(report, cached, ingress)
+    _r2_reject_graft(report, _r2_quota_donor(), ingress)
+
+
+@pytest.mark.parametrize("ingress", ["python", "json"])
+@pytest.mark.parametrize("stage", ["pricing", "productdetails"])
+def test_r2_attempted_transport_failure_can_recover(ingress, stage):
+    supplier = Supplier()
+
+    def respond(call):
+        response = supplier(call)
+        if call.url.path.endswith("/" + stage) and supplier.count("/" + stage) == 1:
+            raise httpx2.ConnectError("synthetic connection refusal")
+        return response
+
+    with DigikeyClient(settings(), transport=httpx2.MockTransport(respond)) as client:
+        report = digikey.resolve_inventory_gaps(request(), client)
+    first, second = (line.observation for line in report.lines[1:])
+    assert first.outcome == "UNAVAILABLE"
+    assert first.attempt_history[-1].result == "TRANSPORT_UNAVAILABLE"
+    assert second.outcome == "MATCHED"
+    assert [a.operation for a in second.attempt_history] == ["PRODUCT_PRICING", "PRODUCT_DETAILS"]
+    assert supplier.count("/token") == 1
+    assert _r1_validate(report, _r1_dump(report, ingress), ingress) == report
+    # Transport failure is recoverable, but does not itself latch quota.
+    _r2_reject_graft(report, _r2_quota_donor(), ingress)
+
+
+@pytest.mark.parametrize("ingress", ["python", "json"])
+def test_r2_logging_refusal_can_recover_with_cached_token(ingress, caplog):
+    supplier = Supplier()
+    logger = logging.getLogger("httpcore2.connection")
+
+    def diagnose(event):
+        if event.reason_code == "UNSAFE_WIRE_LOGGING":
+            logger.setLevel(logging.WARNING)
+
+    with DigikeyClient(
+        settings(), transport=httpx2.MockTransport(supplier), diagnostics=diagnose
+    ) as client:
+        digikey.resolve_inventory_gaps(request(), client)
+        with caplog.at_level(logging.DEBUG, logger="httpcore2.connection"):
+            report = digikey.resolve_inventory_gaps(request(), client)
+    assert report.lines[1].observation.reasons == ["UNSAFE_WIRE_LOGGING"]
+    assert report.lines[2].observation.outcome == "MATCHED"
+    assert [a.operation for a in report.lines[2].observation.attempt_history] == [
+        "PRODUCT_PRICING",
+        "PRODUCT_DETAILS",
+    ]
+    assert supplier.count("/token") == 1
+    assert _r1_validate(report, _r1_dump(report, ingress), ingress) == report
+
+
+@pytest.mark.parametrize("ingress", ["python", "json"])
+def test_r2_exhausted_oauth_budget_requires_new_token(ingress):
+    now = 0.0
+    supplier = Supplier()
+
+    def respond(call):
+        nonlocal now
+        result = supplier(call)
+        if call.url.path.endswith("/pricing"):
+            if supplier.count("/pricing") == 1:
+                return httpx2.Response(401)
+            if supplier.count("/pricing") == 2:
+                now += 301
+        return result
+
+    with DigikeyClient(
+        settings(), transport=httpx2.MockTransport(respond), clock=lambda: now
+    ) as client:
+        report = digikey.resolve_inventory_gaps(request(), client)
+    first, second = (line.observation for line in report.lines[1:])
+    assert "REQUEST_BUDGET_EXHAUSTED" in first.reasons
+    assert first.attempt_history[-1].result == "OK"
+    assert supplier.count("/token") == 3
+    assert second.attempt_history[0].operation == "OAUTH2_TOKEN"
+    assert _r1_validate(report, _r1_dump(report, ingress), ingress) == report
+    cached, _ = run()
+    _r2_reject_graft(report, cached, ingress)
+
+
+@pytest.mark.parametrize("ingress", ["python", "json"])
+def test_r2_closed_client_rejects_even_new_oauth(ingress):
+    supplier = Supplier()
+    with DigikeyClient(settings(), transport=httpx2.MockTransport(supplier)) as client:
+        client.close()
+        report = digikey.resolve_inventory_gaps(request(), client)
+    assert not supplier.requests
+    donor_supplier = Supplier()
+
+    def respond(call):
+        result = donor_supplier(call)
+        if call.url.path.endswith("/token") and donor_supplier.count("/token") == 1:
+            return httpx2.Response(503)
+        return result
+
+    with DigikeyClient(settings(), transport=httpx2.MockTransport(respond)) as client:
+        donor = digikey.resolve_inventory_gaps(request(), client)
+    assert donor.lines[2].observation.outcome == "MATCHED"
+    assert donor.lines[2].observation.attempt_history[0].operation == "OAUTH2_TOKEN"
+    _r2_reject_graft(report, donor, ingress)
+
+
+@pytest.mark.parametrize("ingress", ["python", "json"])
+def test_r2_closed_client_preserves_identifier_precedence(ingress):
+    supplier = Supplier()
+    with DigikeyClient(settings(), transport=httpx2.MockTransport(supplier)) as client:
+        client.close()
+        report = digikey.resolve_inventory_gaps(request(_r1_invalid_request()), client)
+    assert not supplier.requests
+    assert report.lines[1].observation.reasons == ["TRANSPORT_UNAVAILABLE"]
+    assert report.lines[2].observation.reasons == ["INVALID_IDENTIFIER"]
+    assert _r1_validate(report, _r1_dump(report, ingress), ingress) == report
+
+
+@pytest.mark.parametrize("ingress", ["python", "json"])
+def test_r2_logging_refusal_can_precede_closed_client_check(ingress, caplog):
+    supplier = Supplier()
+    logger = logging.getLogger("httpcore2.connection")
+    ticks = 0
+
+    def clock():
+        nonlocal ticks
+        ticks += 1
+        if ticks == 2:
+            logger.setLevel(logging.DEBUG)
+        return 0.0
+
+    with caplog.at_level(logging.WARNING, logger="httpcore2.connection"):
+        with DigikeyClient(
+            settings(), transport=httpx2.MockTransport(supplier), clock=clock
+        ) as client:
+            client.close()
+            report = digikey.resolve_inventory_gaps(request(), client)
+    assert not supplier.requests
+    assert report.lines[1].observation.reasons == ["TRANSPORT_UNAVAILABLE"]
+    assert report.lines[2].observation.reasons == ["UNSAFE_WIRE_LOGGING"]
+    assert _r1_validate(report, _r1_dump(report, ingress), ingress) == report
