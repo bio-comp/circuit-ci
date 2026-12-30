@@ -420,7 +420,8 @@ stock.
 
 The bounded 7A contract remains offline. The direct 7C.1 DigiKey adapter
 below is a separate library boundary: the live read-only pilot is 7B, and
-wiring its observations into sourcing/feasibility remains a later 7C slice.
+7C.2 composes the inventory allocator with that adapter; broader sourcing/feasibility
+aggregation remains separate.
 
 ## Direct DigiKey Product Information V4 adapter (7C.1)
 
@@ -820,3 +821,93 @@ for that contract. A passed check does not establish physical acceptance.
 Future EDA analysis should integrate a version-qualified KiCad Happy CLI
 rather than recreate its general schematic parser. Product sourcing,
 observability and physical testing remain separately scoped future work.
+
+
+## Inventory-to-observation composition (7C.2)
+
+The provider-specific library entry point is
+`circuit_ci.providers.digikey.resolve_inventory_gaps(request, client=None)`.
+It accepts a closed `DigikeyInventorySourcingRequestV1` with
+`request_version="v1"`, `execution_mode="MOCK"` or `"OFFLINE"`, lists of
+`InventoryRequirementV1` and `InventoryUnitV1`, and a list of
+`DigikeySourcingIntentV1` (requirement ID, requested packaging, optional
+required current SKU and optional historical SKU hint). An intent must refer
+to a distinct declared requirement; omitting one is explicit. No caller
+allocation is accepted. Duplicate requirements, units, or intents, unknown
+intent references, malformed nested inputs, mode mismatches, and batches with
+more than two positive uncovered cut-tape intents are rejected before any
+supplier activity, even without a client.
+
+Allocation is one deterministic batch pass through the existing allocator:
+ascending requirement and unit identifiers, exact manufacturer/MPN and required
+revision, owned, available, condition- and revision-verified units with known
+revision. Allocated unit identifiers give the covered quantity, and the gap
+retains uncovered quantity (including spares). This is declared reuse, not a
+physical audit or reservation. The report independently recomputes the full
+allocation when validated to reject locally balanced but globally overlapping
+or incorrectly assigned claims; this is a verification pass, not a second
+allocation for dispatch.
+
+The optional injected client must match the batch's non-live execution mode.
+The caller owns its lifecycle; the composition never constructs a client,
+loads settings or credentials, opens a real supplier connection, parallels,
+or adds retries. Covered requirements, missing intent, unsupported packaging,
+missing client and authorization-blocked requirements retain explicit
+`COVERED`, `MISSING_INTENT`, `UNSUPPORTED_PACKAGING`, `NO_CLIENT` or
+`AUTHORIZATION_BLOCKED` reasons without supplier observations. Each remaining
+eligible positive gap invokes the existing adapter once, using the same
+client. Its quota latch prevents subsequent wire requests, while its
+per-gap failure evidence is retained. The final validated attempt's
+UNAUTHORIZED or FORBIDDEN result stops all later eligible dispatches in this
+invocation, including when an unresolved 401 ends in a local request-budget or
+quota refusal. The original outcome and evidence are preserved; a recovered
+401 does not block later dispatches. Independent nonterminal failures do not
+delete other observations.
+
+The closed `DigikeyInventorySourcingReportV1` retains the validated request,
+client availability, complete sorted `lines` (gap plus either exact bound
+supplier request and complete observation or explicit not-attempted reason),
+and permanently false `live_procurement_qualified` and
+`physical_fit="UNVERIFIED"`. Its validator binds all gaps to recomputed
+allocation, all requests to intent, all observations to requests and transport
+mode, and subsequent lines to preceding shared-client evidence. The
+same terminal authorization transition governs both execution and verification.
+The report reuses the client's pricing-identifier validation: a locally invalid
+MPN requires an unattempted `INVALID_IDENTIFIER` hold, even after quota is
+latched; a valid MPN cannot claim that refusal. Each per-requirement request
+budget starts fresh, so budget exhaustion requires attempt evidence, whereas a
+caller-owned MOCK client can already have latched quota at entry. Initial
+quota is unknown; invalid identifiers do not resolve that uncertainty. Any
+other valid-identifier path passes the initial quota check unless it explicitly
+reports local quota exhaustion. Once unlatched state is established, a later
+quota refusal requires an observed latch (HTTP 429 or zero remaining quota,
+including on a successful response). Missing quota headers do not latch it.
+
+A cached token is initially possible and may expire at any time; observation
+timestamps cannot establish token expiry. Failed OAuth acquisition or exhausted
+applicable request budget excludes usable token reuse until reacquisition. An
+actual attempted transport failure need not close the client; a local
+`TRANSPORT_UNAVAILABLE` refusal before an attempt establishes irreversible
+closure, including when a previous stage succeeded. Later valid identifiers
+cannot produce wire evidence after closure, but logging refusal still precedes
+the closed-client check. A MOCK client cannot claim `LIVE_ACCESS_NOT_ENABLED`.
+These are internal consistency constraints, not authenticity or physical truth. A catalog match
+does not establish the required physical revision. Repeated observations of
+one variant are not independent supplier allocations and are not aggregated.
+
+Use `report.model_dump()` / `DigikeyInventorySourcingReportV1.model_validate()`
+for Python (exact Decimal values required); use `report.model_dump_json()` /
+`DigikeyInventorySourcingReportV1.model_validate_json()` for JSON. The latter
+rejects duplicate keys and fractional number tokens and routes nested
+observations through the qualified observation decoder before closed
+validation, preserving Decimal coefficient/exponent without binary floating
+point. A naive strict envelope around a 7C.1 price-bearing observation does
+not provide that JSON decoding boundary. No raw responses or credentials
+are retained. The report does not add delivery, cost, tax, shipping, order
+increment, stock commitments, CAD or electrical feasibility claims, nor does
+it change the 7A evidence vocabulary.
+
+The maintained synthetic LAN Lantern scenario exercises covered, partially
+covered (including a spare) and uncovered requirements and ineligible units;
+the synthetic SPD Inspector identity case preserves the exact TE MPN and
+historical SKU hint without representing actual inventory or prices.
