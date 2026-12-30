@@ -74,6 +74,20 @@ explanatory only and never becomes the current orderable SKU. Delivery dates,
 shipping, tax and landed cost remain unknown, as do datasheet content and
 physical compatibility.
 
+The 7C.2 library-only `resolve_inventory_gaps` composition accepts a
+`DigikeyInventorySourcingRequestV1` of declared requirements, physical-unit
+records and per-requirement `DigikeySourcingIntentV1`. It allocates with the
+existing inventory allocator before any supplier work and retains the complete
+batch and sorted gaps in a `DigikeyInventorySourcingReportV1`. It supports
+only MOCK and OFFLINE execution with an optional caller-owned client, bounds
+eligible positive gaps to two, and stops further dispatch after terminal
+authentication/authorization refusal. No client is created, credentials loaded
+or supply reserved by the composition. Use the report's own
+`model_validate_json()` for lossless nested observation Decimal decoding.
+See [the composition contract](docs/01_architecture.md#inventory-to-observation-composition-7c2).
+Observations are not pooled supplier stock, current offers, physical revision
+evidence or build readiness.
+
 Its tests are synthetic implementation qualification. The separately executed
 7B production pilot is not repeated or established here, and this Python
 implementation is not live-qualified.
