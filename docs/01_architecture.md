@@ -418,9 +418,249 @@ incomplete-specification and absent-document cases are deliberately modified
 controls, not historical facts. An empty filtered result establishes no zero
 stock.
 
-The bounded 7A contract remains offline. The live read-only DigiKey pilot is
-7B, and wiring uncovered inventory gaps into sourcing/feasibility is 7C;
-neither is implemented here.
+The bounded 7A contract remains offline. The direct 7C.1 DigiKey adapter
+below is a separate library boundary: the live read-only pilot is 7B, and
+wiring its observations into sourcing/feasibility remains a later 7C slice.
+
+## Direct DigiKey Product Information V4 adapter (7C.1)
+
+`circuit_ci.providers.digikey` is a bounded, first-party, library-only adapter
+from one uncovered `InventoryGapV1` to a normalized `DigikeyObservationV1`.
+It does not modify or feed `circuit_ci.core.sourcing`: the 7A evaluator keeps
+its `SearchObservationV1` contract, `SYNTHETIC_DIRECT`/`CATALOG_SNAPSHOT`
+source kinds and permanently false `live_procurement_qualified`. Integration
+with the full feasibility evaluator remains a later slice.
+
+Supported operations are exactly the two-legged OAuth token request
+(`POST https://api.digikey.com/v1/oauth2/token`) and two product reads on the
+fixed production origin: `GET /products/v4/search/{productNumber}/pricing` and
+`GET /products/v4/search/{productNumber}/productdetails`. Only the US site,
+English language and USD currency are supported; a missing or different
+returned locale holds the observation. The client uses TLS verification,
+ignores environment proxies (`trust_env=False`), never follows redirects,
+bounds connect/read/write/pool timeouts at 8/25/8/8 seconds and rejects decoded
+bodies over 2 MiB. It rejects malformed identifiers, redirects and any attempt
+to use another destination; an identifier is one URL-encoded path segment on
+the fixed origin.
+
+Live access requires an explicit Boolean `DigikeyClient(..., live=True)`
+opt-in; default construction performs no network access and non-Boolean
+authorization values are rejected before the protected operation. Tests inject
+`httpx2.MockTransport`, and every observation records its transport mode so a
+mock result is never labeled authenticated production evidence.
+`DigikeySettings` reads only `CCI_DIGIKEY_*` variables and does not load
+`.env` files; its client ID, client secret and account ID are all secret values
+with hidden validation inputs, and invalid configuration is reported as a
+fixed, sanitized error. `load_keychain_settings()` requires an explicit Boolean
+opt-in, consults the macOS Keychain only when opted in, never on import, and is
+tested exclusively against synthetic subprocess results. Credentials, tokens and
+raw payloads are kept out of representations, diagnostics and public error
+messages. Credential text is validated for the intended transport
+representation (ASCII where header use requires it, UTF-8 encodability for
+secrets) and expected request-construction encoding failures are translated to
+sanitized typed errors without retaining sensitive exceptions. Settings are
+immutable and each client takes a revalidated, detached credential snapshot
+without consulting configuration sources again. Shutdown clears authentication
+state and sanitizes supported transport close errors; context-manager cleanup
+retains a primary exception and records a safe shutdown-failure note. Bearer tokens are
+validated as printable ASCII without whitespace before use, and requests fail
+closed with a typed `UNSAFE_WIRE_LOGGING` outcome while `httpx2` INFO or
+`httpcore2` DEBUG wire logging is enabled.
+
+One requirement permits two product GETs, one additional retry after a 401
+token refresh and two OAuth requests; the maximums are fixed and not
+caller-configurable, and a new request budget starts with all counters at zero.
+Quota is latched on the client as soon as response status/headers are observed:
+a fresh request budget cannot bypass observed exhaustion, a 401 carrying zero
+remaining quota does not trigger a refresh, and a 429 latches even when a later
+stream-close error occurs. Latching does not undo or bypass the response
+decision already received. Only the documented numeric quota fields
+(`X-RateLimit-*`, `X-BurstLimit-*`, `Retry-After`) are preserved, bounded to
+2,147,483,647; malformed, out-of-range or conflicting values are unknown. HTTP
+429 is reported with any valid numeric `Retry-After` preserved, normalized to the same final response quota
+evidence, and is never
+slept on or retried.
+
+Pricing coverage follows a fixed decision table: an absent product count is
+unknown, a count larger than the returned page is limited, and a count smaller
+than the page (or a page larger than the fixed limit of 10) is an invalid
+response that stops before ProductDetails. No pagination is performed. An
+empty result with unknown coverage is not exhaustive absence, and an empty
+result never establishes zero stock. A complete empty search with known
+matching filters is `NO_MATCH`; missing, blank or unusable identity evidence
+that could belong to the requested part yields `HOLD`, not an exhaustive
+negative.
+
+Catalog identity is extracted only from validated HTTPS DigiKey product-detail
+URLs with supported locale/path structure, no user information, no explicit
+port, no raw or percent-encoded ASCII control characters, well-formed percent encoding, and a positive
+ASCII-decimal catalog ID. Missing, malformed and contradictory identity stay
+distinct. A rejected URL is not retained as a usable product link, while
+a valid independently returned details URL can remain partial evidence. Returned distributor SKUs are validated before use. Lifecycle
+evidence from both endpoints is preserved separately, and an active status
+combined with an explicit discontinued or end-of-life indication (including
+padded status text normalized consistently) is a typed conflict held for
+review. Cross-endpoint manufacturer/package IDs are compared when both provide
+them; explicit ID contradictions conflict even when names match. Price-break
+quantities must be unique on both endpoints, while the two endpoints' prices are
+not required to agree.
+
+Operational diagnostics record every attempted request exactly once: an initial
+401 remains visible after a successful retry, `SUCCESS` is emitted only after
+the consumed body validates, and endpoint provenance reflects actual requests
+rather than a cached token's earlier OAuth exchange. Typed client failures carry
+the actual failed operation, including OAuth-refresh failures; only a details
+response can produce the details-specific not-found reason.
+
+The adapter preserves requested and applied filters separately. DigiKey can
+omit false-valued applied filters, so an omitted value is recorded as unknown
+(`None`), and an unavailable tariff filter is never presented as a qualified
+tariff exclusion. A historical SKU that appears in
+`OtherNames` is explanatory evidence only; the current orderable SKU must come
+from the variation's own DigiKey product number, and an explicitly required
+current SKU is never overridden by an alias.
+
+ProductPricing selects a variation only by exact manufacturer name, exact full
+MPN, explicitly identified cut-tape packaging (`Cut Tape` or `Cut Tape (CT)`)
+and a nonempty current SKU. ProductDetails independently confirms the same
+manufacturer, MPN, current SKU, cut-tape package, locale and numeric catalog
+item identifier from validated HTTPS DigiKey product URLs. Zero eligible
+variations distinguish empty search, mismatch and missing evidence; multiple
+eligible variations are ambiguous, and any pricing/details disagreement is a
+conflict rather than a fallback.
+
+The observation preserves package-specific quantity, MOQ, maximum distribution
+quantity, standard price tiers as exact `Decimal` values, lifecycle text,
+manufacturer lead-time metadata and candidate product/datasheet URLs. Missing
+quantity, MOQ or price stays unknown rather than defaulting. Normalized
+observation monetary JSON round-trips canonical finite Decimal strings (including
+exponent forms emitted by valid Decimals) through the closed decoder without
+accepting Python-mapping string coercion or weakening wire numeric contracts.
+The defensive decimal domain is closed under canonical round-trip. Wire numbers
+retain a 128-digit mantissa and absolute lexical exponent bound of 128; normalized
+money at both Python and JSON ingress permits at most 128 coefficient digits and
+absolute stored and adjusted exponents of 256, without rounding. Integer-form JSON negative zero preserves its monetary sign
+without changing integer quantity semantics. Provider-derived normalized integer
+quantities, price breaks and quota fields retain the same conservative int32
+bounds as the consumed wire fields (not universal supplier API limits); local
+demand and catalog identifiers have independent domains. Unsupported
+relaxed JSON validation options are rejected.
+Observation ingress validates the reachable evidence lifecycle rather than
+inferring successful supplier work from endpoint names alone. The ordered
+`attempt_history` records each actual attempt's operation, received HTTP
+status (including absent headers), and sanitized terminal result. A result
+of `OK` means the consumed wire payload validated, not that all later
+semantic checks passed. No credentials, raw headers, or response bodies are
+stored in this history. The unique `endpoint_provenance` is the first-attempt
+projection, and `quota_evidence` pairs positionally with attempts that
+received headers. Identical quota observations are retained on real retries.
+The replay permits cached-token operation, a new token before details if
+the cached token expires, and one product retry after a 401 and intervening
+successful OAuth acquisition; it prohibits impossible ordering, later
+attempts after terminal failure or observed quota exhaustion, and attempts
+beyond the fixed budget. A 429 outcome and its retry interval are bound to the
+same terminal response. Endpoint-specific not-found reasons identify that
+actual failed operation, including when OAuth refresh follows a details 401.
+Local refusals preserve prior evidence without inventing a response status.
+
+Fact availability follows semantic resolution as well as validated payload
+stages. No-wire observations retain request identity and hints but cannot
+claim supplier facts. Unsupported requested packaging stops before supplier
+work (a zero gap remains NOT_NEEDED). The adapter records `pricing_selection`
+and `pricing_exact_identity_count` at the completed pricing selection step,
+separately from the final normalized outcome. The count describes exact
+manufacturer/MPN identities on the consumed page, not the entire supplier
+catalog; it is unknown before selection. A selection HOLD with no exact
+identities must reflect missing identity evidence, not an evaluated package
+variation. Pricing CONFLICT requires a SKU-selection basis (an exact identity
+or an explicitly required SKU); a REQUIRED_SKU_MISMATCH requires an explicit
+SKU requirement. NO_ELIGIBLE_VARIATION is a fallback, not a companion to a
+specific variation-rejection reason. Multiple specific rejections may coexist.
+With evaluated pricing selection and a supported pricing locale, COMPLETE
+coverage requires neither PRICING_TRUNCATED nor PRICING_COUNT_UNKNOWN,
+LIMITED requires only PRICING_TRUNCATED, and UNKNOWN requires only
+PRICING_COUNT_UNKNOWN, among these two count limitations. This applies
+whether or not a variant was ultimately selected, including failed
+continuations. Before selection, semantic failures or unusable pricing locale
+may leave coverage unknown without count evidence or despite known truncation;
+the two count limitations cannot coexist at any stage. Missing variation data
+is distinct from pagination coverage.
+DETAILS_LOCALE_UNUSABLE requires an applicable terminal details-locale HOLD
+decision, which in turn requires that limitation. Such a refusal precedes
+selected variant, catalog and lifecycle evidence, including later product or
+datasheet URL evaluation. Locale refusals distinguish known incompatible locale
+from missing locale evidence: a complete incompatible details locale cannot
+be classified as unknown; a partially missing locale remains unknown, and
+completely absent details locale may retain the supported earlier pricing locale
+with an explicit details-locale limitation. Selected HOLD observations due to
+pricing coverage or filter limitations remain valid. A completed empty,
+mismatched, ambiguous or conflicting selection does not require details. A
+negative selection becomes HOLD when coverage or filter evidence is insufficient for
+an exhaustive conclusion. Only an eligible retained candidate requires a
+later details operation; a local quota or budget refusal cannot replace an
+already completed pricing conclusion even if the final response exhausts
+quota. A failed continuation keeps its candidate and applicable pricing
+limitations without claiming details facts or a fabricated HTTP response.
+
+Historical alias state requires an inspected exact-identity population
+(recorded by `historical_alias_population_inspected`); no exact product means
+no attributed alias evidence. A selected product may be one of several exact
+products, while inspection without an eligible selected product requires
+one exact identity. Exact-product packaging mismatch can retain genuine alias
+evidence; the alias never changes the required current SKU.
+
+A valid details payload may establish independent catalog or lifecycle
+evidence before final variant normalization. Cross-endpoint conflicts precede
+lifecycle evaluation; each explicit details catalog reason must agree with
+its evaluated state, while compound conflicts need not include a separate
+reason for every partial fact. Zero matching details SKU variations
+(SKU_DISAGREEMENT), multiple matches (DETAILS_SKU_AMBIGUOUS), and one matching
+variation with incompatible packaging (DETAILS_PACKAGE_DISAGREEMENT) are
+mutually exclusive. Independent manufacturer, MPN and catalog conflicts can
+coexist with any one of them. A known catalog mismatch is a terminal conflict:
+it cannot be reclassified as a later INVALID_RESPONSE. This does not exclude
+a confirmed catalog followed by invalid price tiers, or a MALFORMED catalog
+classification retained before a Unicode text-normalization failure.
+Lifecycle contradiction stops normalization.
+All selected facts, including a selected HOLD, require exact requested
+manufacturer/MPN, supported cut-tape packaging and locale, confirmed catalog,
+and the pricing-selected details SKU (including any required SKU). Variant
+facts are committed together only after potentially failing semantic text
+and price normalization succeeds. Completed variant observations admit only
+pricing context and applicable informational limitations; earlier semantic
+rejection or operational failure reasons are incompatible. Four informational
+reasons are bidirectionally bound to the completed variant facts for both
+MATCHED and selected HOLD: ZERO_QUANTITY_AVAILABLE for zero quantity,
+UNKNOWN_QUANTITY for absent quantity, UNKNOWN_MOQ for absent MOQ, and
+UNKNOWN_PRICE for an empty normalized price-tier list. They are required
+when their condition holds and rejected when it does not. The same
+coverage/filter decision determines MATCHED versus selected HOLD during
+construction and ingress. Earlier pricing limitations can remain alongside
+the actual later terminal failure; unrelated terminal reasons cannot.
+
+Both Python mapping and JSON ingestion enforce the same attempt and
+semantic-decision contract. These pre-integration extensions of the v1
+observation add `attempt_history`, `historical_alias_population_inspected`,
+`pricing_selection` and `pricing_exact_identity_count`. Older records with
+supplier-response evidence but insufficient attempt or completed selection
+evidence are rejected rather than guessing historical status, result, order
+or exact-identity population; regenerate them from the original authorized
+synthetic or supplier evidence. The
+projection is a consistency check, not proof of authentic supplier responses:
+a caller can still supply a coherent unauthenticated record. Offline and
+not-needed records require no attempts. A failed current attempt preserves
+its received status if present; no received headers or local refusal never
+inherits the previous response status.
+It never infers an order increment, a committed delivery date, shipping, tax or
+landed cost from MOQ, packaging or generic lead time; those fields are
+explicitly unobserved. A datasheet URL is a candidate link, not verified
+document content or electrical compatibility. Every observation states
+`live_procurement_qualified = false` and `physical_fit = UNVERIFIED`.
+
+Adapter tests are synthetic implementation qualification over
+`httpx2.MockTransport`. The 7B production pilot was executed separately by the
+technical director; this implementation is not live-qualified and makes no
+production request.
 
 ## Scoped rule evidence and status semantics
 
