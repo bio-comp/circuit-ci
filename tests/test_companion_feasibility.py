@@ -116,7 +116,7 @@ def clearance(
         else:
             subject = "display_opening"
     if applies_to_unit_id is None:
-        applies_to_unit_id = "__DEFAULT_UNIT__"
+        applies_to_unit_id = "unit-b-r2"
     return ClearanceEvidenceV1(
         evidence_id=evidence_id,
         subject=subject,
@@ -562,8 +562,8 @@ def test_no_borrowed_positive_on_swaps_and_unit_identity_binding():
         capabilities=preflight.CapabilityDeclaration(display=True, page_controls=["touch"]),
     )
     evidence = [
-        clearance("ev-display-ok", measured=True, actual_mm=12.0),
-        clearance("ev-touch-ok", measured=True, actual_mm=12.0),
+        clearance("ev-display-ok", measured=True, actual_mm=12.0, applies_to_unit_id="unit-b-r2"),
+        clearance("ev-touch-ok", measured=True, actual_mm=12.0, applies_to_unit_id="unit-b-r2"),
     ]
     base = base_request(
         routes=[
@@ -583,14 +583,41 @@ def test_no_borrowed_positive_on_swaps_and_unit_identity_binding():
     assert positive.routes[0].route_verdict == "SUPPORTED_FOR_DECLARED_SCOPE"
     assert positive.routes[0].allocated_unit_ids == ["unit-b-r2"]
 
-    # same-model, same-revision different-unit swap -> allocates different unit, no borrowed old unit id
+    # same-model, same-revision different-unit swap -> stale unit-specific evidence cannot be borrowed
     swapped_unit = base.model_copy(
         update={"inventory_units": [unit(unit_id="unit-b-r2-other", revision="R2")]}
     )
     rep = evaluate_feasibility(swapped_unit)
     assert rep.routes[0].allocated_unit_ids == ["unit-b-r2-other"]
-    assert rep.routes[0].allocated_unit_ids != ["unit-b-r2"]
-    assert rep.routes[0].route_verdict == "SUPPORTED_FOR_DECLARED_SCOPE"
+    assert rep.routes[0].route_verdict != "SUPPORTED_FOR_DECLARED_SCOPE"
+    assert any("not bound to allocated unit" in c.reason for c in rep.routes[0].access_checks)
+
+    # correctly rebound replacement unit -> supported
+    rebound_evidence = [
+        clearance(
+            "ev-display-ok", measured=True, actual_mm=12.0, applies_to_unit_id="unit-b-r2-other"
+        ),
+        clearance(
+            "ev-touch-ok", measured=True, actual_mm=12.0, applies_to_unit_id="unit-b-r2-other"
+        ),
+    ]
+    rebound = base_request(
+        routes=[
+            route(
+                route_id="touch",
+                candidate=cand,
+                control="touch",
+                declaration=touch_decl,
+                display_ev="ev-display-ok",
+                control_ev="ev-touch-ok",
+            )
+        ],
+        units=[unit(unit_id="unit-b-r2-other", revision="R2")],
+        evidence=rebound_evidence,
+    )
+    rep_rebound = evaluate_feasibility(rebound)
+    assert rep_rebound.routes[0].allocated_unit_ids == ["unit-b-r2-other"]
+    assert rep_rebound.routes[0].route_verdict == "SUPPORTED_FOR_DECLARED_SCOPE"
 
     # R2 -> R1 swap on requirement/inventory/candidate/route binding
     cand_r1 = b_candidate(revision="R1")
@@ -854,9 +881,11 @@ def test_inventory_exclusions_distinct_and_availability_restores_allocation():
         capabilities=preflight.CapabilityDeclaration(display=True, page_controls=["boot_button"]),
     )
     evidence = [
-        clearance("ev-display-ok", measured=True, actual_mm=12.0),
-        clearance("ev-boot-ok", measured=True, actual_mm=8.0, required_min_mm=6.0),
-        clearance("ev-touch-ok", measured=True, actual_mm=12.0),
+        clearance("ev-display-ok", measured=True, actual_mm=12.0, applies_to_unit_id="u1"),
+        clearance(
+            "ev-boot-ok", measured=True, actual_mm=8.0, required_min_mm=6.0, applies_to_unit_id="u1"
+        ),
+        clearance("ev-touch-ok", measured=True, actual_mm=12.0, applies_to_unit_id="u1"),
     ]
     base_kwargs = dict(
         candidates=[cand],

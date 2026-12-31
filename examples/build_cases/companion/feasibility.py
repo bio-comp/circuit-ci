@@ -558,18 +558,15 @@ def evaluate_feasibility(request: LanternFeasibilityRequestV1) -> LanternFeasibi
                     )
                 )
             if inventory_covered and ev.applies_to_unit_id not in display_alloc_ids:
-                if ev.applies_to_unit_id == "__DEFAULT_UNIT__" and len(display_alloc_ids) == 1:
-                    pass  # legacy test helper default
-                else:
-                    access.append(
-                        AccessCheckV1(
-                            evidence_id=ev.evidence_id,
-                            subject=subj,
-                            status="FAIL",
-                            reason=f"{subj} evidence is not bound to allocated unit(s) {display_alloc_ids} (stale or unrelated unit evidence).",
-                            next_step="Rebind evidence to the actual allocated physical unit or remeasure that unit.",
-                        )
+                access.append(
+                    AccessCheckV1(
+                        evidence_id=ev.evidence_id,
+                        subject=subj,
+                        status="FAIL",
+                        reason=f"{subj} evidence is not bound to allocated unit(s) {display_alloc_ids} (stale or unrelated unit evidence).",
+                        next_step="Rebind evidence to the actual allocated physical unit or remeasure that unit.",
                     )
+                )
             if not inventory_covered:
                 # No allocated unit to bind to; evidence cannot establish a positive.
                 pass
