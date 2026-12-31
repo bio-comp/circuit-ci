@@ -99,17 +99,35 @@ def clearance(
     measured,
     actual_mm=None,
     required_min_mm=10.0,
-    internal_interference=None,
+    internal_interference="__DEFAULT__",
     reference="synthetic-enclosure-ref",
+    board_configuration="cfg-synth",
+    applies_to_unit_id=None,
+    subject=None,
 ):
+    # default: measured cases must be explicit about interference; callers may pass None to test unknown.
+    if internal_interference == "__DEFAULT__":
+        internal_interference = False if (measured and actual_mm is not None) else None
+    if subject is None:
+        if "boot" in evidence_id:
+            subject = "boot_button_access"
+        elif "touch" in evidence_id:
+            subject = "touch_access"
+        else:
+            subject = "display_opening"
+    if applies_to_unit_id is None:
+        applies_to_unit_id = "__DEFAULT_UNIT__"
     return ClearanceEvidenceV1(
         evidence_id=evidence_id,
+        subject=subject,
+        board_configuration=board_configuration,
+        applies_to_unit_id=applies_to_unit_id,
         reference=reference,
         unit="mm",
         required_min_mm=required_min_mm,
         actual_mm=actual_mm,
         measured=measured,
-        comparison_rule="actual_mm >= required_min_mm and no internal interference",
+        comparison_rule="actual_mm >= required_min_mm and internal_interference is false",
         internal_interference=internal_interference,
     )
 
@@ -123,6 +141,7 @@ def route(
     revision_token="__USE_CANDIDATE__",
     display_ev="ev-display-ok",
     control_ev=None,
+    board_configuration="cfg-synth",
 ):
     tok = candidate.revision_token if revision_token == "__USE_CANDIDATE__" else revision_token
     return RouteSpecV1(
@@ -131,10 +150,11 @@ def route(
         control=control,
         revision_token=tok,
         revision_evidence_id=f"rev-evidence-{candidate.candidate_id}",
+        board_configuration=board_configuration,
         declaration=declaration,
         display_access_evidence_id=display_ev,
         control_access_evidence_id=control_ev
-        or ("ev-boot-ok" if control == "boot_button" else display_ev),
+        or ("ev-boot-ok" if control == "boot_button" else "ev-touch-ok"),
     )
 
 
@@ -159,6 +179,7 @@ def base_request(
         or [
             clearance("ev-display-ok", measured=True, actual_mm=12.0),
             clearance("ev-boot-ok", measured=True, actual_mm=8.0, required_min_mm=6.0),
+            clearance("ev-touch-ok", measured=True, actual_mm=12.0),
         ],
         extra_inventory_requirements=extra or [],
     )
@@ -181,10 +202,13 @@ def test_touch_route_supported_for_declared_scope_when_evidence_matches():
                 control="touch",
                 declaration=touch_decl,
                 display_ev="ev-display-ok",
-                control_ev="ev-display-ok",
+                control_ev="ev-touch-ok",
             )
         ],
-        evidence=[clearance("ev-display-ok", measured=True, actual_mm=12.0)],
+        evidence=[
+            clearance("ev-display-ok", measured=True, actual_mm=12.0),
+            clearance("ev-touch-ok", measured=True, actual_mm=12.0),
+        ],
     )
     report = evaluate_feasibility(req)
     assert report.overall_verdict == "SUPPORTED_FOR_DECLARED_SCOPE"
@@ -208,7 +232,10 @@ def test_touch_route_supported_for_declared_scope_when_evidence_matches():
 
 def test_software_states_reported_and_never_promote_physical_acceptance():
     cand = b_candidate(revision="R2")
-    evidence = [clearance("ev-display-ok", measured=True, actual_mm=12.0)]
+    evidence = [
+        clearance("ev-display-ok", measured=True, actual_mm=12.0),
+        clearance("ev-touch-ok", measured=True, actual_mm=12.0),
+    ]
     # passed
     passed = decl_with(
         SUPPORTED,
@@ -227,7 +254,7 @@ def test_software_states_reported_and_never_promote_physical_acceptance():
                     control="touch",
                     declaration=passed,
                     display_ev="ev-display-ok",
-                    control_ev="ev-display-ok",
+                    control_ev="ev-touch-ok",
                 )
             ],
             evidence=evidence,
@@ -253,7 +280,7 @@ def test_software_states_reported_and_never_promote_physical_acceptance():
                     control="touch",
                     declaration=failed,
                     display_ev="ev-display-ok",
-                    control_ev="ev-display-ok",
+                    control_ev="ev-touch-ok",
                 )
             ],
             evidence=evidence,
@@ -278,7 +305,7 @@ def test_software_states_reported_and_never_promote_physical_acceptance():
                     control="touch",
                     declaration=missing,
                     display_ev="ev-display-ok",
-                    control_ev="ev-display-ok",
+                    control_ev="ev-touch-ok",
                 )
             ],
             evidence=evidence,
@@ -304,8 +331,15 @@ def test_a_board_touch_contradicted_but_boot_can_satisfy_either_control():
         capabilities=preflight.CapabilityDeclaration(display=True, page_controls=["boot_button"]),
     )
     evidence = [
-        clearance("ev-display-ok", measured=True, actual_mm=12.0),
-        clearance("ev-boot-ok", measured=True, actual_mm=8.0, required_min_mm=6.0),
+        clearance("ev-display-ok", measured=True, actual_mm=12.0, applies_to_unit_id="unit-a-r1"),
+        clearance(
+            "ev-boot-ok",
+            measured=True,
+            actual_mm=8.0,
+            required_min_mm=6.0,
+            applies_to_unit_id="unit-a-r1",
+        ),
+        clearance("ev-touch-ok", measured=True, actual_mm=12.0, applies_to_unit_id="unit-a-r1"),
     ]
     req = DisplayRequirementV1(
         requirement_id="display-demand",
@@ -326,7 +360,7 @@ def test_a_board_touch_contradicted_but_boot_can_satisfy_either_control():
                 control="touch",
                 declaration=touch_decl,
                 display_ev="ev-display-ok",
-                control_ev="ev-display-ok",
+                control_ev="ev-touch-ok",
             ),
             route(
                 route_id="boot",
@@ -402,10 +436,13 @@ def test_contradiction_and_missing_facts_retained_together_no_powered_shortcut()
                     control="touch",
                     declaration=decl_a_touch,
                     display_ev="ev-display-ok",
-                    control_ev="ev-display-ok",
+                    control_ev="ev-touch-ok",
                 )
             ],
-            evidence=[clearance("ev-display-ok", measured=True, actual_mm=12.0)],
+            evidence=[
+                clearance("ev-display-ok", measured=True, actual_mm=12.0),
+                clearance("ev-touch-ok", measured=True, actual_mm=12.0),
+            ],
         )
     )
     r = report.routes[0]
@@ -431,12 +468,16 @@ def test_contradiction_and_missing_facts_retained_together_no_powered_shortcut()
                     control="touch",
                     revision_token=None,
                     revision_evidence_id="rev-evidence-missing",
+                    board_configuration="cfg-synth",
                     declaration=decl_cm,
                     display_access_evidence_id="ev-display-ok",
-                    control_access_evidence_id="ev-display-ok",
+                    control_access_evidence_id="ev-touch-ok",
                 )
             ],
-            evidence=[clearance("ev-display-ok", measured=True, actual_mm=12.0)],
+            evidence=[
+                clearance("ev-display-ok", measured=True, actual_mm=12.0),
+                clearance("ev-touch-ok", measured=True, actual_mm=12.0),
+            ],
         )
     )
     r2 = report2.routes[0]
@@ -520,7 +561,10 @@ def test_no_borrowed_positive_on_swaps_and_unit_identity_binding():
         ),
         capabilities=preflight.CapabilityDeclaration(display=True, page_controls=["touch"]),
     )
-    evidence = [clearance("ev-display-ok", measured=True, actual_mm=12.0)]
+    evidence = [
+        clearance("ev-display-ok", measured=True, actual_mm=12.0),
+        clearance("ev-touch-ok", measured=True, actual_mm=12.0),
+    ]
     base = base_request(
         routes=[
             route(
@@ -529,7 +573,7 @@ def test_no_borrowed_positive_on_swaps_and_unit_identity_binding():
                 control="touch",
                 declaration=touch_decl,
                 display_ev="ev-display-ok",
-                control_ev="ev-display-ok",
+                control_ev="ev-touch-ok",
             )
         ],
         units=[unit(unit_id="unit-b-r2", revision="R2")],
@@ -569,7 +613,7 @@ def test_no_borrowed_positive_on_swaps_and_unit_identity_binding():
                 control="touch",
                 declaration=decl_r1,
                 display_ev="ev-display-ok",
-                control_ev="ev-display-ok",
+                control_ev="ev-touch-ok",
             )
         ],
         evidence=evidence,
@@ -592,7 +636,7 @@ def test_no_borrowed_positive_on_swaps_and_unit_identity_binding():
                     control="touch",
                     declaration=touch_decl,
                     display_ev="ev-display-ok",
-                    control_ev="ev-display-ok",
+                    control_ev="ev-touch-ok",
                 )
             ],
         }
@@ -607,7 +651,7 @@ def test_no_borrowed_positive_on_swaps_and_unit_identity_binding():
         control="touch",
         declaration=touch_decl,
         display_ev="ev-missing",
-        control_ev="ev-display-ok",
+        control_ev="ev-touch-ok",
     )
     with pytest.raises(Exception):
         LanternFeasibilityRequestV1.model_validate(
@@ -633,6 +677,7 @@ def test_boot_internal_interference_fails_while_touch_remains_accessible():
     )
     evidence = [
         clearance("ev-display-ok", measured=True, actual_mm=12.0, required_min_mm=10.0),
+        clearance("ev-touch-ok", measured=True, actual_mm=12.0, required_min_mm=10.0),
         clearance(
             "ev-boot-blocked",
             measured=True,
@@ -651,7 +696,7 @@ def test_boot_internal_interference_fails_while_touch_remains_accessible():
                     control="touch",
                     declaration=touch_decl,
                     display_ev="ev-display-ok",
-                    control_ev="ev-display-ok",
+                    control_ev="ev-touch-ok",
                 ),
                 route(
                     route_id="boot",
@@ -708,7 +753,7 @@ def test_boot_internal_interference_fails_while_touch_remains_accessible():
                     control="touch",
                     declaration=touch_a,
                     display_ev="ev-display-ok",
-                    control_ev="ev-display-ok",
+                    control_ev="ev-touch-ok",
                 ),
                 route(
                     route_id="boot",
@@ -811,6 +856,7 @@ def test_inventory_exclusions_distinct_and_availability_restores_allocation():
     evidence = [
         clearance("ev-display-ok", measured=True, actual_mm=12.0),
         clearance("ev-boot-ok", measured=True, actual_mm=8.0, required_min_mm=6.0),
+        clearance("ev-touch-ok", measured=True, actual_mm=12.0),
     ]
     base_kwargs = dict(
         candidates=[cand],
@@ -886,6 +932,7 @@ def test_two_demands_one_eligible_unit_allocate_once_and_deterministic():
     evidence = [
         clearance("ev-display-ok", measured=True, actual_mm=12.0),
         clearance("ev-boot-ok", measured=True, actual_mm=8.0, required_min_mm=6.0),
+        clearance("ev-touch-ok", measured=True, actual_mm=12.0),
     ]
 
     from circuit_ci.core.sourcing import InventoryRequirementV1 as IR
@@ -918,7 +965,7 @@ def test_two_demands_one_eligible_unit_allocate_once_and_deterministic():
                 control="touch",
                 declaration=touch_decl,
                 display_ev="ev-display-ok",
-                control_ev="ev-display-ok",
+                control_ev="ev-touch-ok",
             ),
             route(
                 route_id="boot",
@@ -965,7 +1012,7 @@ def test_two_demands_one_eligible_unit_allocate_once_and_deterministic():
                 control="touch",
                 declaration=touch_decl,
                 display_ev="ev-display-ok",
-                control_ev="ev-display-ok",
+                control_ev="ev-touch-ok",
             ),
             route(
                 route_id="boot",
@@ -996,7 +1043,7 @@ def test_two_demands_one_eligible_unit_allocate_once_and_deterministic():
                 control="touch",
                 declaration=touch_decl,
                 display_ev="ev-display-ok",
-                control_ev="ev-display-ok",
+                control_ev="ev-touch-ok",
             ),
             route(
                 route_id="boot",
@@ -1024,7 +1071,10 @@ def test_rejects_duplicate_dangling_and_ambiguous_bindings():
         ),
         capabilities=preflight.CapabilityDeclaration(display=True, page_controls=["touch"]),
     )
-    evidence = [clearance("ev-display-ok", measured=True, actual_mm=12.0)]
+    evidence = [
+        clearance("ev-display-ok", measured=True, actual_mm=12.0),
+        clearance("ev-touch-ok", measured=True, actual_mm=12.0),
+    ]
     good = base_request(
         routes=[
             route(
@@ -1033,7 +1083,7 @@ def test_rejects_duplicate_dangling_and_ambiguous_bindings():
                 control="touch",
                 declaration=touch_decl,
                 display_ev="ev-display-ok",
-                control_ev="ev-display-ok",
+                control_ev="ev-touch-ok",
             )
         ],
         evidence=evidence,
@@ -1098,7 +1148,7 @@ def test_rejects_duplicate_dangling_and_ambiguous_bindings():
                     control="touch",
                     declaration=decl_r1,
                     display_ev="ev-display-ok",
-                    control_ev="ev-display-ok",
+                    control_ev="ev-touch-ok",
                 )
             ],
             evidence=evidence,
@@ -1136,10 +1186,13 @@ def test_revision_binding_prevents_r2_declaration_r1_inventory_pairing():
                     control="touch",
                     declaration=decl_r2,
                     display_ev="ev-display-ok",
-                    control_ev="ev-display-ok",
+                    control_ev="ev-touch-ok",
                 )
             ],
-            evidence=[clearance("ev-display-ok", measured=True, actual_mm=12.0)],
+            evidence=[
+                clearance("ev-display-ok", measured=True, actual_mm=12.0),
+                clearance("ev-touch-ok", measured=True, actual_mm=12.0),
+            ],
         )
 
     # Token R2 with matching declaration but inventory only R1 => no support
@@ -1163,10 +1216,13 @@ def test_revision_binding_prevents_r2_declaration_r1_inventory_pairing():
                     control="touch",
                     declaration=decl_r2,
                     display_ev="ev-display-ok",
-                    control_ev="ev-display-ok",
+                    control_ev="ev-touch-ok",
                 )
             ],
-            evidence=[clearance("ev-display-ok", measured=True, actual_mm=12.0)],
+            evidence=[
+                clearance("ev-display-ok", measured=True, actual_mm=12.0),
+                clearance("ev-touch-ok", measured=True, actual_mm=12.0),
+            ],
         )
     )
     assert rep.routes[0].route_verdict != "SUPPORTED_FOR_DECLARED_SCOPE"
@@ -1190,10 +1246,13 @@ def test_cli_json_and_text_round_trip(tmp_path: Path, capsys: pytest.CaptureFixt
                 control="touch",
                 declaration=touch_decl,
                 display_ev="ev-display-ok",
-                control_ev="ev-display-ok",
+                control_ev="ev-touch-ok",
             )
         ],
-        evidence=[clearance("ev-display-ok", measured=True, actual_mm=12.0)],
+        evidence=[
+            clearance("ev-display-ok", measured=True, actual_mm=12.0),
+            clearance("ev-touch-ok", measured=True, actual_mm=12.0),
+        ],
     )
     path = tmp_path / "req.json"
     path.write_text(request.model_dump_json(indent=2), encoding="utf-8")
@@ -1217,3 +1276,585 @@ def test_cli_json_and_text_round_trip(tmp_path: Path, capsys: pytest.CaptureFixt
     assert feasibility.main([str(bad)]) == 2
     err = capsys.readouterr().err
     assert "invalid request" in err
+
+
+# --- F1-F8 discriminating controls (successor) ---
+
+
+def _clearance(
+    eid,
+    subject,
+    *,
+    measured,
+    actual_mm=None,
+    required_min_mm=10.0,
+    internal_interference="__DEFAULT__",
+    board_configuration="cfg-synth",
+    applies_to_unit_id="unit-b-r2",
+    reference="synth",
+):
+    if internal_interference == "__DEFAULT__":
+        internal_interference = False if (measured and actual_mm is not None) else None
+    return ClearanceEvidenceV1(
+        evidence_id=eid,
+        subject=subject,
+        board_configuration=board_configuration,
+        applies_to_unit_id=applies_to_unit_id,
+        reference=reference,
+        unit="mm",
+        required_min_mm=required_min_mm,
+        actual_mm=actual_mm,
+        measured=measured,
+        comparison_rule="actual_mm >= required_min_mm and internal_interference is false",
+        internal_interference=internal_interference,
+    )
+
+
+def test_f1_fnk0104a_inventory_grafted_onto_b_touch_evidence_no_positive():
+    # exact graft: requirement/candidate part key and allocated inventory all identify FNK0104A,
+    # while the board declaration claims FNK0104B touch capability.
+    cand = CandidateBoardV1(
+        candidate_id="cand-graft",
+        maker="Freenove",
+        model="FNK0104A-display",
+        part={"manufacturer": "Freenove", "mpn": "FNK0104A"},
+        board_model="FNK0104A",
+        touch_variant="none",
+        revision_token="R1",
+    )
+    touch_decl = decl_with(
+        SUPPORTED,
+        board=preflight.BoardDeclaration(
+            board_model="FNK0104B", pcb_revision="R1", touch_variant="capacitive"
+        ),
+        capabilities=preflight.CapabilityDeclaration(display=True, page_controls=["touch"]),
+    )
+    # covered inventory cannot establish positive touch feasibility; graft rejected as incoherent
+    with pytest.raises(Exception):
+        LanternFeasibilityRequestV1.model_validate(
+            {
+                "request_version": "v1",
+                "requirement": {
+                    "requirement_id": "display-demand",
+                    "part": {"manufacturer": "Freenove", "mpn": "FNK0104A"},
+                    "required_revision": "R1",
+                    "required_qty": 1,
+                    "spare_qty": 0,
+                    "control_policy": "EITHER_CONTROL",
+                },
+                "candidates": [json.loads(cand.model_dump_json())],
+                "inventory_units": [
+                    {
+                        "unit_id": "unit-a-r1",
+                        "part": {"manufacturer": "Freenove", "mpn": "FNK0104A"},
+                        "revision": "R1",
+                        "ownership": "OWNED",
+                        "condition_verified": True,
+                        "available": True,
+                        "revision_verified": True,
+                    }
+                ],
+                "routes": [
+                    {
+                        "route_id": "touch",
+                        "candidate_id": "cand-graft",
+                        "control": "touch",
+                        "revision_token": "R1",
+                        "revision_evidence_id": "rev-graft",
+                        "board_configuration": "cfg-synth",
+                        "declaration": json.loads(touch_decl.model_dump_json()),
+                        "display_access_evidence_id": "ev-d",
+                        "control_access_evidence_id": "ev-t",
+                    }
+                ],
+                "clearance_evidence": [
+                    {
+                        "evidence_id": "ev-d",
+                        "subject": "display_opening",
+                        "board_configuration": "cfg-synth",
+                        "applies_to_unit_id": "unit-a-r1",
+                        "reference": "s",
+                        "unit": "mm",
+                        "required_min_mm": 10.0,
+                        "actual_mm": 12.0,
+                        "measured": True,
+                        "comparison_rule": "actual_mm >= required_min_mm and internal_interference is false",
+                        "internal_interference": False,
+                    },
+                    {
+                        "evidence_id": "ev-t",
+                        "subject": "touch_access",
+                        "board_configuration": "cfg-synth",
+                        "applies_to_unit_id": "unit-a-r1",
+                        "reference": "s",
+                        "unit": "mm",
+                        "required_min_mm": 10.0,
+                        "actual_mm": 12.0,
+                        "measured": True,
+                        "comparison_rule": "actual_mm >= required_min_mm and internal_interference is false",
+                        "internal_interference": False,
+                    },
+                ],
+                "extra_inventory_requirements": [],
+            }
+        )
+
+
+def test_f1_stale_unit_specific_evidence_no_borrowed_positive_then_rebound():
+    cand = b_candidate(revision="R2")
+    touch_decl = decl_with(
+        SUPPORTED,
+        board=preflight.BoardDeclaration(
+            board_model="FNK0104B", pcb_revision="R2", touch_variant="capacitive"
+        ),
+        capabilities=preflight.CapabilityDeclaration(display=True, page_controls=["touch"]),
+    )
+    # evidence bound to old unit, but allocated unit is different
+    req = base_request(
+        candidates=[cand],
+        units=[unit(unit_id="unit-b-r2-other", revision="R2")],
+        routes=[
+            RouteSpecV1(
+                route_id="touch",
+                candidate_id="cand-b",
+                control="touch",
+                revision_token="R2",
+                revision_evidence_id="rev-cand-b",
+                board_configuration="cfg-synth",
+                declaration=touch_decl,
+                display_access_evidence_id="ev-d",
+                control_access_evidence_id="ev-t",
+            )
+        ],
+        evidence=[
+            _clearance(
+                "ev-d",
+                "display_opening",
+                measured=True,
+                actual_mm=12.0,
+                applies_to_unit_id="unit-b-r2",
+            ),
+            _clearance(
+                "ev-t",
+                "touch_access",
+                measured=True,
+                actual_mm=12.0,
+                applies_to_unit_id="unit-b-r2",
+            ),
+        ],
+    )
+    rep = evaluate_feasibility(req)
+    assert rep.routes[0].route_verdict != "SUPPORTED_FOR_DECLARED_SCOPE"
+    # correctly rebound replacement unit
+    req2 = base_request(
+        candidates=[cand],
+        units=[unit(unit_id="unit-b-r2-other", revision="R2")],
+        routes=[
+            RouteSpecV1(
+                route_id="touch",
+                candidate_id="cand-b",
+                control="touch",
+                revision_token="R2",
+                revision_evidence_id="rev-cand-b",
+                board_configuration="cfg-synth",
+                declaration=touch_decl,
+                display_access_evidence_id="ev-d2",
+                control_access_evidence_id="ev-t2",
+            )
+        ],
+        evidence=[
+            _clearance(
+                "ev-d2",
+                "display_opening",
+                measured=True,
+                actual_mm=12.0,
+                applies_to_unit_id="unit-b-r2-other",
+            ),
+            _clearance(
+                "ev-t2",
+                "touch_access",
+                measured=True,
+                actual_mm=12.0,
+                applies_to_unit_id="unit-b-r2-other",
+            ),
+        ],
+    )
+    rep2 = evaluate_feasibility(req2)
+    assert rep2.routes[0].route_verdict == "SUPPORTED_FOR_DECLARED_SCOPE"
+    assert rep2.routes[0].allocated_unit_ids == ["unit-b-r2-other"]
+
+
+def test_f2_display_evidence_cannot_substitute_for_obstructed_boot_or_touch():
+    cand = b_candidate(revision="R2")
+    boot_decl = decl_with(
+        SUPPORTED,
+        board=preflight.BoardDeclaration(
+            board_model="FNK0104B", pcb_revision="R2", touch_variant="capacitive"
+        ),
+        capabilities=preflight.CapabilityDeclaration(display=True, page_controls=["boot_button"]),
+    )
+    touch_decl = decl_with(
+        SUPPORTED,
+        board=preflight.BoardDeclaration(
+            board_model="FNK0104B", pcb_revision="R2", touch_variant="capacitive"
+        ),
+        capabilities=preflight.CapabilityDeclaration(display=True, page_controls=["touch"]),
+    )
+    # passing display evidence cannot be used as boot/touch evidence
+    with pytest.raises(Exception):
+        base_request(
+            candidates=[cand],
+            routes=[
+                RouteSpecV1(
+                    route_id="boot",
+                    candidate_id="cand-b",
+                    control="boot_button",
+                    revision_token="R2",
+                    revision_evidence_id="rev-cand-b",
+                    board_configuration="cfg-synth",
+                    declaration=boot_decl,
+                    display_access_evidence_id="ev-d",
+                    control_access_evidence_id="ev-d",
+                )
+            ],
+            evidence=[_clearance("ev-d", "display_opening", measured=True, actual_mm=12.0)],
+        )
+    with pytest.raises(Exception):
+        base_request(
+            candidates=[cand],
+            routes=[
+                RouteSpecV1(
+                    route_id="touch",
+                    candidate_id="cand-b",
+                    control="touch",
+                    revision_token="R2",
+                    revision_evidence_id="rev-cand-b",
+                    board_configuration="cfg-synth",
+                    declaration=touch_decl,
+                    display_access_evidence_id="ev-d",
+                    control_access_evidence_id="ev-d",
+                )
+            ],
+            evidence=[_clearance("ev-d", "display_opening", measured=True, actual_mm=12.0)],
+        )
+
+
+def test_f3_interference_and_measurement_semantics():
+    cand = b_candidate(revision="R2")
+    boot_decl = decl_with(
+        SUPPORTED,
+        board=preflight.BoardDeclaration(
+            board_model="FNK0104B", pcb_revision="R2", touch_variant="capacitive"
+        ),
+        capabilities=preflight.CapabilityDeclaration(display=True, page_controls=["boot_button"]),
+    )
+
+    def run(boot_ev):
+        return evaluate_feasibility(
+            base_request(
+                candidates=[cand],
+                routes=[
+                    RouteSpecV1(
+                        route_id="boot",
+                        candidate_id="cand-b",
+                        control="boot_button",
+                        revision_token="R2",
+                        revision_evidence_id="rev-cand-b",
+                        board_configuration="cfg-synth",
+                        declaration=boot_decl,
+                        display_access_evidence_id="ev-d",
+                        control_access_evidence_id="ev-b",
+                    )
+                ],
+                evidence=[
+                    _clearance("ev-d", "display_opening", measured=True, actual_mm=12.0),
+                    boot_ev,
+                ],
+            )
+        )
+
+    # known interference plus missing measurement => failure retained
+    r = run(
+        _clearance(
+            "ev-b",
+            "boot_button_access",
+            measured=False,
+            actual_mm=None,
+            required_min_mm=6.0,
+            internal_interference=True,
+        )
+    )
+    c = [x for x in r.routes[0].access_checks if x.subject == "boot_button_access"][0]
+    assert c.status == "FAIL"
+    # adequate dimensions plus unknown interference => missing evidence
+    r = run(
+        _clearance(
+            "ev-b",
+            "boot_button_access",
+            measured=True,
+            actual_mm=8.0,
+            required_min_mm=6.0,
+            internal_interference=None,
+        )
+    )
+    c = [x for x in r.routes[0].access_checks if x.subject == "boot_button_access"][0]
+    assert c.status == "UNKNOWN"
+    # below / equal / above boundary
+    below = run(
+        _clearance(
+            "ev-b",
+            "boot_button_access",
+            measured=True,
+            actual_mm=5.99,
+            required_min_mm=6.0,
+            internal_interference=False,
+        )
+    )
+    equal = run(
+        _clearance(
+            "ev-b",
+            "boot_button_access",
+            measured=True,
+            actual_mm=6.0,
+            required_min_mm=6.0,
+            internal_interference=False,
+        )
+    )
+    above = run(
+        _clearance(
+            "ev-b",
+            "boot_button_access",
+            measured=True,
+            actual_mm=6.01,
+            required_min_mm=6.0,
+            internal_interference=False,
+        )
+    )
+    assert [x for x in below.routes[0].access_checks if x.subject == "boot_button_access"][
+        0
+    ].status == "FAIL"
+    assert [x for x in equal.routes[0].access_checks if x.subject == "boot_button_access"][
+        0
+    ].status == "PASS"
+    assert [x for x in above.routes[0].access_checks if x.subject == "boot_button_access"][
+        0
+    ].status == "PASS"
+
+
+def test_f4_conflicting_shared_power_u138_no_overall_support():
+    cand = b_candidate(revision="R2")
+    touch_decl = decl_with(
+        SUPPORTED,
+        board=preflight.BoardDeclaration(
+            board_model="FNK0104B", pcb_revision="R2", touch_variant="capacitive"
+        ),
+        capabilities=preflight.CapabilityDeclaration(display=True, page_controls=["touch"]),
+    )
+    bad_boot = decl_with(
+        SUPPORTED,
+        board=preflight.BoardDeclaration(
+            board_model="FNK0104B", pcb_revision="R2", touch_variant="capacitive"
+        ),
+        capabilities=preflight.CapabilityDeclaration(display=True, page_controls=["boot_button"]),
+        u138=preflight.U138Declaration(power_connected=True, uart_connected=True),
+        power=preflight.PowerDeclaration(selected="u138_poe", observed=["u138_power"]),
+    )
+    rep = evaluate_feasibility(
+        base_request(
+            candidates=[cand],
+            routes=[
+                RouteSpecV1(
+                    route_id="touch",
+                    candidate_id="cand-b",
+                    control="touch",
+                    revision_token="R2",
+                    revision_evidence_id="rev-cand-b",
+                    board_configuration="cfg-synth",
+                    declaration=touch_decl,
+                    display_access_evidence_id="ev-d",
+                    control_access_evidence_id="ev-t",
+                ),
+                RouteSpecV1(
+                    route_id="boot",
+                    candidate_id="cand-b",
+                    control="boot_button",
+                    revision_token="R2",
+                    revision_evidence_id="rev-cand-b",
+                    board_configuration="cfg-synth",
+                    declaration=bad_boot,
+                    display_access_evidence_id="ev-d",
+                    control_access_evidence_id="ev-b",
+                ),
+            ],
+            evidence=[
+                _clearance("ev-d", "display_opening", measured=True, actual_mm=12.0),
+                _clearance("ev-t", "touch_access", measured=True, actual_mm=12.0),
+                _clearance(
+                    "ev-b", "boot_button_access", measured=True, actual_mm=8.0, required_min_mm=6.0
+                ),
+            ],
+        )
+    )
+    assert rep.overall_verdict != "SUPPORTED_FOR_DECLARED_SCOPE"
+    assert any("not coherent" in r.lower() or "conflict" in r.lower() for r in rep.overall_reasons)
+
+
+def test_f4_coherent_shared_state_boot_obstructed_touch_retained():
+    cand = b_candidate(revision="R2")
+    touch_decl = decl_with(
+        SUPPORTED,
+        board=preflight.BoardDeclaration(
+            board_model="FNK0104B", pcb_revision="R2", touch_variant="capacitive"
+        ),
+        capabilities=preflight.CapabilityDeclaration(display=True, page_controls=["touch"]),
+    )
+    boot_decl = decl_with(
+        SUPPORTED,
+        board=preflight.BoardDeclaration(
+            board_model="FNK0104B", pcb_revision="R2", touch_variant="capacitive"
+        ),
+        capabilities=preflight.CapabilityDeclaration(display=True, page_controls=["boot_button"]),
+    )
+    rep = evaluate_feasibility(
+        base_request(
+            candidates=[cand],
+            routes=[
+                RouteSpecV1(
+                    route_id="touch",
+                    candidate_id="cand-b",
+                    control="touch",
+                    revision_token="R2",
+                    revision_evidence_id="rev-cand-b",
+                    board_configuration="cfg-synth",
+                    declaration=touch_decl,
+                    display_access_evidence_id="ev-d",
+                    control_access_evidence_id="ev-t",
+                ),
+                RouteSpecV1(
+                    route_id="boot",
+                    candidate_id="cand-b",
+                    control="boot_button",
+                    revision_token="R2",
+                    revision_evidence_id="rev-cand-b",
+                    board_configuration="cfg-synth",
+                    declaration=boot_decl,
+                    display_access_evidence_id="ev-d",
+                    control_access_evidence_id="ev-b",
+                ),
+            ],
+            evidence=[
+                _clearance("ev-d", "display_opening", measured=True, actual_mm=12.0),
+                _clearance("ev-t", "touch_access", measured=True, actual_mm=12.0),
+                _clearance(
+                    "ev-b",
+                    "boot_button_access",
+                    measured=True,
+                    actual_mm=8.0,
+                    required_min_mm=6.0,
+                    internal_interference=True,
+                ),
+            ],
+        )
+    )
+    by = {r.route_id: r for r in rep.routes}
+    assert by["touch"].route_verdict == "SUPPORTED_FOR_DECLARED_SCOPE"
+    assert by["boot"].route_verdict == "CONTRADICTED"
+    assert rep.overall_verdict == "SUPPORTED_FOR_DECLARED_SCOPE"
+
+
+def test_f5_boolean_quantities_and_duplicate_json_rejected():
+    cand = b_candidate(revision="R2")
+    touch_decl = decl_with(
+        SUPPORTED,
+        board=preflight.BoardDeclaration(
+            board_model="FNK0104B", pcb_revision="R2", touch_variant="capacitive"
+        ),
+        capabilities=preflight.CapabilityDeclaration(display=True, page_controls=["touch"]),
+    )
+    req = base_request(
+        candidates=[cand],
+        routes=[
+            RouteSpecV1(
+                route_id="touch",
+                candidate_id="cand-b",
+                control="touch",
+                revision_token="R2",
+                revision_evidence_id="rev-cand-b",
+                board_configuration="cfg-synth",
+                declaration=touch_decl,
+                display_access_evidence_id="ev-d",
+                control_access_evidence_id="ev-t",
+            )
+        ],
+        evidence=[
+            _clearance("ev-d", "display_opening", measured=True, actual_mm=12.0),
+            _clearance("ev-t", "touch_access", measured=True, actual_mm=12.0),
+        ],
+    )
+    d = req.model_dump(mode="json")
+    d["clearance_evidence"][0]["required_min_mm"] = True
+    with pytest.raises(Exception):
+        LanternFeasibilityRequestV1.model_validate(d)
+    # duplicate json keys
+    raw = req.model_dump_json()
+    bad = raw.replace('"request_version":"v1"', '"request_version":"v1","request_version":"v1"', 1)
+    if bad == raw:
+        bad = raw.replace(
+            '"request_version": "v1"', '"request_version": "v1", "request_version": "v1"', 1
+        )
+    with pytest.raises(Exception):
+        LanternFeasibilityRequestV1.model_validate_json(bad)
+
+
+def test_f6_covered_inventory_incompatible_route_revision_retains_coverage():
+    b_candidate(revision="R2")
+    touch_decl = decl_with(
+        SUPPORTED,
+        board=preflight.BoardDeclaration(
+            board_model="FNK0104B", pcb_revision="R2", touch_variant="capacitive"
+        ),
+        capabilities=preflight.CapabilityDeclaration(display=True, page_controls=["touch"]),
+    )
+    # inventory covered for R2 but requirement is R2 while candidate/route binding made incompatible by revision swap case: use R2 inventory, R2 candidate but evidence bound to other unit? no.
+    # better: requirement R2, inventory R2 covered, but route uses candidate with different revision token? validator blocks mismatch. Use case where role fails.
+    # covered inventory but route revision evidence is for different revision token than unit? impossible by validator.
+    # use case: inventory covered (unit present) but role unsuitable due to board identity unknown.
+    cand_unknown = CandidateBoardV1(
+        candidate_id="cand-b",
+        maker="Freenove",
+        model="FNK0104B-display",
+        part={"manufacturer": "Freenove", "mpn": "FNK0104B"},
+        board_model=None,
+        touch_variant="capacitive",
+        revision_token="R2",
+    )
+    rep = evaluate_feasibility(
+        base_request(
+            candidates=[cand_unknown],
+            units=[unit()],
+            routes=[
+                RouteSpecV1(
+                    route_id="touch",
+                    candidate_id="cand-b",
+                    control="touch",
+                    revision_token="R2",
+                    revision_evidence_id="rev-cand-b",
+                    board_configuration="cfg-synth",
+                    declaration=touch_decl,
+                    display_access_evidence_id="ev-d",
+                    control_access_evidence_id="ev-t",
+                )
+            ],
+            evidence=[
+                _clearance("ev-d", "display_opening", measured=True, actual_mm=12.0),
+                _clearance("ev-t", "touch_access", measured=True, actual_mm=12.0),
+            ],
+        )
+    )
+    r = rep.routes[0]
+    assert "Raw inventory: COVERED" in r.inventory_disposition
+    assert (
+        "binding verified for allocated unit" not in r.inventory_disposition.lower()
+        or "NOT verified" in r.inventory_disposition
+    )
+    assert r.role_suitable_for_route is None

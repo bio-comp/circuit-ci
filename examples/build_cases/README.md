@@ -96,9 +96,11 @@ one inventory batch.
 The evaluator composes existing contracts: it invokes `preflight.evaluate(...)`
 for each route's declaration, and `resolve_inventory_gaps(...)` with
 `execution_mode="OFFLINE"`, no client, and no intents for the display batch. It
-binds candidate/route/revision tokens, allocated unit IDs, and enclosure access
-evidence. It does not invent supplier offers, stock, wiring, energization,
-live procurement qualification, or physical acceptance.
+binds candidate/route/revision tokens, allocated unit IDs, and typed enclosure
+access evidence (subject + board configuration + physical unit). Shared
+power/U138/edition facts must be coherent across alternatives. It does not
+invent supplier offers, stock, wiring, energization, live procurement
+qualification, or physical acceptance.
 
 ```bash
 uv run --locked python examples/build_cases/companion/feasibility_example.py

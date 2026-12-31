@@ -14,7 +14,7 @@ if __package__ in {None, ""}:
     if str(_repo) not in sys.path:
         sys.path.insert(0, str(_repo))
 
-from circuit_ci.core.sourcing import InventoryUnitV1
+from circuit_ci.core.sourcing import InventoryUnitV1, PartKeyV1
 from examples.build_cases.companion import preflight
 from examples.build_cases.companion.feasibility import (
     CandidateBoardV1,
@@ -55,7 +55,7 @@ def main() -> None:
         candidate_id="cand-b-rev-a",
         maker="Freenove",
         model="FNK0104B-display",
-        part={"manufacturer": "Freenove", "mpn": "FNK0104B"},
+        part=PartKeyV1(manufacturer="Freenove", mpn="FNK0104B"),
         board_model="FNK0104B",
         touch_variant="capacitive",
         revision_token="REV-A-SYNTH",
@@ -64,7 +64,7 @@ def main() -> None:
         request_version="v1",
         requirement=DisplayRequirementV1(
             requirement_id="display-demand",
-            part={"manufacturer": "Freenove", "mpn": "FNK0104B"},
+            part=PartKeyV1(manufacturer="Freenove", mpn="FNK0104B"),
             required_revision="REV-A-SYNTH",
             required_qty=1,
             spare_qty=0,
@@ -74,7 +74,7 @@ def main() -> None:
         inventory_units=[
             InventoryUnitV1(
                 unit_id="unit-synth-1",
-                part={"manufacturer": "Freenove", "mpn": "FNK0104B"},
+                part=PartKeyV1(manufacturer="Freenove", mpn="FNK0104B"),
                 revision="REV-A-SYNTH",
                 ownership="OWNED",
                 condition_verified=True,
@@ -89,9 +89,10 @@ def main() -> None:
                 control="touch",
                 revision_token=cand.revision_token,
                 revision_evidence_id="rev-evidence-synth",
+                board_configuration="cfg-synth-enclosure-a",
                 declaration=_decl("touch"),
                 display_access_evidence_id="ev-display",
-                control_access_evidence_id="ev-display",
+                control_access_evidence_id="ev-touch",
             ),
             RouteSpecV1(
                 route_id="boot-button",
@@ -99,6 +100,7 @@ def main() -> None:
                 control="boot_button",
                 revision_token=cand.revision_token,
                 revision_evidence_id="rev-evidence-synth",
+                board_configuration="cfg-synth-enclosure-a",
                 declaration=_decl("boot_button"),
                 display_access_evidence_id="ev-display",
                 control_access_evidence_id="ev-boot",
@@ -107,22 +109,41 @@ def main() -> None:
         clearance_evidence=[
             ClearanceEvidenceV1(
                 evidence_id="ev-display",
+                subject="display_opening",
+                board_configuration="cfg-synth-enclosure-a",
+                applies_to_unit_id="unit-synth-1",
                 reference="synthetic-panel-opening",
                 unit="mm",
                 required_min_mm=10.0,
                 actual_mm=12.0,
                 measured=True,
-                comparison_rule="actual_mm >= required_min_mm and no internal interference",
+                comparison_rule="actual_mm >= required_min_mm and internal_interference is false",
+                internal_interference=False,
+            ),
+            ClearanceEvidenceV1(
+                evidence_id="ev-touch",
+                subject="touch_access",
+                board_configuration="cfg-synth-enclosure-a",
+                applies_to_unit_id="unit-synth-1",
+                reference="synthetic-panel-opening",
+                unit="mm",
+                required_min_mm=10.0,
+                actual_mm=12.0,
+                measured=True,
+                comparison_rule="actual_mm >= required_min_mm and internal_interference is false",
                 internal_interference=False,
             ),
             ClearanceEvidenceV1(
                 evidence_id="ev-boot",
+                subject="boot_button_access",
+                board_configuration="cfg-synth-enclosure-a",
+                applies_to_unit_id="unit-synth-1",
                 reference="synthetic-boot-access",
                 unit="mm",
                 required_min_mm=6.0,
                 actual_mm=8.0,
                 measured=True,
-                comparison_rule="actual_mm >= required_min_mm and no internal interference",
+                comparison_rule="actual_mm >= required_min_mm and internal_interference is false",
                 internal_interference=False,
             ),
         ],

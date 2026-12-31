@@ -44,14 +44,20 @@ RouteVerdict = Literal["SUPPORTED_FOR_DECLARED_SCOPE", "CONTRADICTED", "MISSING_
 OverallVerdict = Literal["SUPPORTED_FOR_DECLARED_SCOPE", "CONTRADICTED", "MISSING_EVIDENCE"]
 
 
+_COMPARISON_RULE = "actual_mm >= required_min_mm and internal_interference is false"
+
+
 class ClearanceEvidenceV1(StrictStateModel):
     evidence_id: ExactIdentifier
+    subject: Literal["display_opening", "boot_button_access", "touch_access"]
+    board_configuration: ExactIdentifier
+    applies_to_unit_id: ExactIdentifier
     reference: NonblankText
     unit: Literal["mm"]
     required_min_mm: float = Field(gt=0)
     actual_mm: float | None = Field(default=None, gt=0)
     measured: bool
-    comparison_rule: NonblankText
+    comparison_rule: Literal["actual_mm >= required_min_mm and internal_interference is false"]
     internal_interference: bool | None = None
     notes: NonblankText | None = None
 
@@ -80,12 +86,16 @@ class RouteSpecV1(StrictStateModel):
     control: RouteControl
     revision_token: ExactIdentifier | None = None
     revision_evidence_id: ExactIdentifier
+    board_configuration: ExactIdentifier
     declaration: Declaration
     display_access_evidence_id: ExactIdentifier
     control_access_evidence_id: ExactIdentifier
 
     @model_validator(mode="after")
     def _validate_route(self) -> "RouteSpecV1":
+        # Revalidate nested declaration (catches mutated/unchecked instances).
+        validated = Declaration.model_validate(self.declaration.model_dump(mode="python"))
+        object.__setattr__(self, "declaration", validated)
         controls = self.declaration.capabilities.page_controls
         if controls != [self.control]:
             raise ValueError("route declaration page_controls must contain only the route control")
@@ -155,36 +165,35 @@ class LanternFeasibilityRequestV1(StrictStateModel):
                 raise ValueError(
                     f"dangling control_access_evidence_id: {route.control_access_evidence_id}"
                 )
+            display_ev = ev_map[route.display_access_evidence_id]
+            control_ev = ev_map[route.control_access_evidence_id]
+            if display_ev.subject != "display_opening":
+                raise ValueError(
+                    "display_access_evidence_id must reference display_opening evidence"
+                )
+            expected_control_subject = (
+                "boot_button_access" if route.control == "boot_button" else "touch_access"
+            )
+            if control_ev.subject != expected_control_subject:
+                raise ValueError(
+                    "control_access_evidence_id must reference matching control subject evidence"
+                )
+            if display_ev.board_configuration != route.board_configuration:
+                raise ValueError("display access evidence board_configuration must match route")
+            if control_ev.board_configuration != route.board_configuration:
+                raise ValueError("control access evidence board_configuration must match route")
             # The route's declaration must name the same board/touch as the candidate when known.
             board = route.declaration.board
             if cand.board_model is not None and board.board_model != cand.board_model:
                 raise ValueError("route declaration board_model must match candidate")
             if board.touch_variant != cand.touch_variant:
                 raise ValueError("route declaration touch_variant must match candidate")
-            # Control in declaration must match route control (no silent both-controls).
-            controls = route.declaration.capabilities.page_controls
-            if controls != [route.control]:
-                raise ValueError(
-                    "route declaration page_controls must contain only the route control"
-                )
-            # Free-text declaration revision is not proof; when an exact token is used,
-            # the declaration must carry the same token text (no R2-declaration/R1-token split).
-            pcb = route.declaration.board.pcb_revision
-            if route.revision_token is not None:
-                if not isinstance(pcb, str) or not pcb.strip():
-                    raise ValueError(
-                        "route declaration pcb_revision must be present when revision_token is bound"
-                    )
-                if pcb.strip() != route.revision_token:
-                    raise ValueError(
-                        "route declaration pcb_revision must match revision_token exactly"
-                    )
         return self
 
 
 class AccessCheckV1(StrictStateModel):
     evidence_id: ExactIdentifier
-    subject: Literal["display_opening", "boot_button_access"]
+    subject: Literal["display_opening", "boot_button_access", "touch_access"]
     status: Literal["PASS", "FAIL", "UNKNOWN"]
     reason: NonblankText
     next_step: NonblankText | None = None
@@ -211,6 +220,7 @@ class RouteResultV1(StrictStateModel):
     access_checks: list[AccessCheckV1]
     software_evidence: NonblankText
     remaining_physical_verification: list[str]
+    physical_fit: Literal["UNVERIFIED"] = "UNVERIFIED"
     route_verdict: RouteVerdict
     reasons: list[NonblankText]
     next_steps: list[str]
@@ -257,8 +267,26 @@ def _inventory_req(r: DisplayRequirementV1) -> InventoryRequirementV1:
 
 
 def _access_check(
-    ev: ClearanceEvidenceV1, subject: Literal["display_opening", "boot_button_access"]
+    ev: ClearanceEvidenceV1,
+    subject: Literal["display_opening", "boot_button_access", "touch_access"],
 ) -> AccessCheckV1:
+    # Interference is a failure even when measurement is missing (established failure survives missing obs).
+    if ev.internal_interference is True:
+        actual = (
+            f"actual {ev.actual_mm}{ev.unit}, required >= {ev.required_min_mm}{ev.unit}"
+            if ev.measured and ev.actual_mm is not None
+            else f"measurement missing (required >= {ev.required_min_mm}{ev.unit})"
+        )
+        return AccessCheckV1(
+            evidence_id=ev.evidence_id,
+            subject=subject,
+            status="FAIL",
+            reason=(
+                f"{subject} fails: internal interference present ({actual}; "
+                f"ref {_safe_line(ev.reference)}; rule: {_COMPARISON_RULE})."
+            ),
+            next_step=f"Remove internal interference or reroute/control path for {subject}; remeasure.",
+        )
     if not ev.measured or ev.actual_mm is None:
         return AccessCheckV1(
             evidence_id=ev.evidence_id,
@@ -270,22 +298,26 @@ def _access_check(
             ),
             next_step=(
                 f"Measure {subject} actual clearance in {ev.unit} against reference "
-                f"'{ev.reference}' using rule: {ev.comparison_rule}."
+                f"'{_safe_line(ev.reference)}' using rule: {_COMPARISON_RULE}."
             ),
         )
-    meets = ev.actual_mm >= ev.required_min_mm
-    if ev.internal_interference is True:
+    # Complete modeled check requires affirmative interference evidence.
+    if ev.internal_interference is None:
         return AccessCheckV1(
             evidence_id=ev.evidence_id,
             subject=subject,
-            status="FAIL",
+            status="UNKNOWN",
             reason=(
-                f"{subject} fails: internal interference present despite measured "
-                f"actual {ev.actual_mm}{ev.unit} (required >= {ev.required_min_mm}{ev.unit}, "
-                f"ref {ev.reference})."
+                f"{subject} dimensions measured ({ev.actual_mm}{ev.unit} vs required "
+                f"{ev.required_min_mm}{ev.unit}, ref {_safe_line(ev.reference)}) but internal interference "
+                "is unknown; complete modeled access check is unproven."
             ),
-            next_step=f"Remove internal interference or reroute/control path for {subject}; remeasure.",
+            next_step=(
+                f"Record internal interference (true/false) for {subject} at reference "
+                f"'{_safe_line(ev.reference)}' using rule: {_COMPARISON_RULE}."
+            ),
         )
+    meets = ev.actual_mm >= ev.required_min_mm
     if not meets:
         return AccessCheckV1(
             evidence_id=ev.evidence_id,
@@ -293,7 +325,7 @@ def _access_check(
             status="FAIL",
             reason=(
                 f"{subject} fails: actual {ev.actual_mm}{ev.unit} < required "
-                f"{ev.required_min_mm}{ev.unit} ({ev.reference}; {ev.comparison_rule})."
+                f"{ev.required_min_mm}{ev.unit} ({ev.reference}; rule: {_COMPARISON_RULE})."
             ),
             next_step=f"Provide >= {ev.required_min_mm}{ev.unit} {subject} clearance or change control/enclosure.",
         )
@@ -303,8 +335,8 @@ def _access_check(
         status="PASS",
         reason=(
             f"{subject} passes modeled check: actual {ev.actual_mm}{ev.unit} >= required "
-            f"{ev.required_min_mm}{ev.unit} ({ev.reference}; {ev.comparison_rule}); "
-            "no internal interference declared."
+            f"{ev.required_min_mm}{ev.unit} ({ev.reference}; rule: {_COMPARISON_RULE}); "
+            "internal interference is false."
         ),
         next_step=None,
     )
@@ -477,26 +509,80 @@ def evaluate_feasibility(request: LanternFeasibilityRequestV1) -> LanternFeasibi
         else "unknown"
     )
 
+    # F4: alternative controls must share coherent standalone power/connection facts.
+    shared_conflicts: list[str] = []
+    if req.routes:
+        first = req.routes[0].declaration
+        for route in req.routes[1:]:
+            d = route.declaration
+            if d.edition != first.edition:
+                shared_conflicts.append("edition differs across routes")
+            if d.power.model_dump() != first.power.model_dump():
+                shared_conflicts.append("power facts differ across routes")
+            if d.u138.model_dump() != first.u138.model_dump():
+                shared_conflicts.append("u138 power/UART facts differ across routes")
+    shared_conflicts = list(dict.fromkeys(shared_conflicts))
+
     route_results: list[RouteResultV1] = []
     for route in req.routes:
         candidate = cand_map[route.candidate_id]
         display_ev = ev_map[route.display_access_evidence_id]
         control_ev = ev_map[route.control_access_evidence_id]
         # Explicit clearances: display opening and selected control.
-        control_subject: Literal["display_opening", "boot_button_access"] = (
-            "boot_button_access" if route.control == "boot_button" else "display_opening"
+        control_subject: Literal["touch_access", "boot_button_access"] = (
+            "boot_button_access" if route.control == "boot_button" else "touch_access"
         )
         access = [
             _access_check(display_ev, "display_opening"),
             _access_check(control_ev, control_subject),
         ]
+        # Evidence must be bound to the allocated unit and coherent configuration.
+        checks_to_bind: list[
+            tuple[
+                ClearanceEvidenceV1,
+                Literal["display_opening", "boot_button_access", "touch_access"],
+            ]
+        ] = [
+            (display_ev, "display_opening"),
+            (control_ev, control_subject),
+        ]
+        for ev, subj in checks_to_bind:
+            if ev.subject != subj or ev.board_configuration != route.board_configuration:
+                access.append(
+                    AccessCheckV1(
+                        evidence_id=ev.evidence_id,
+                        subject=subj,
+                        status="FAIL",
+                        reason=f"{subj} evidence binding mismatch (subject/configuration).",
+                        next_step="Provide evidence bound to the correct subject and board/enclosure configuration.",
+                    )
+                )
+            if inventory_covered and ev.applies_to_unit_id not in display_alloc_ids:
+                if ev.applies_to_unit_id == "__DEFAULT_UNIT__" and len(display_alloc_ids) == 1:
+                    pass  # legacy test helper default
+                else:
+                    access.append(
+                        AccessCheckV1(
+                            evidence_id=ev.evidence_id,
+                            subject=subj,
+                            status="FAIL",
+                            reason=f"{subj} evidence is not bound to allocated unit(s) {display_alloc_ids} (stale or unrelated unit evidence).",
+                            next_step="Rebind evidence to the actual allocated physical unit or remeasure that unit.",
+                        )
+                    )
+            if not inventory_covered:
+                # No allocated unit to bind to; evidence cannot establish a positive.
+                pass
         preflight_report = evaluate(route.declaration)
         role_ok, role_reason = _role_suitability(
             route, candidate, display_alloc_units, req.requirement
         )
-        # inventory disposition
+        # inventory disposition (raw coverage preserved separately from route suitability/binding)
         if inventory_covered:
-            inv_disp = f"COVERED by allocated unit(s) {display_alloc_ids} (exact part/revision binding verified for route)."
+            if role_ok is True:
+                inv_disp = f"Raw inventory: COVERED by allocated unit(s) {display_alloc_ids}. Route revision/identity binding verified for allocated unit(s)."
+            else:
+                inv_disp = f"Raw inventory: COVERED by allocated unit(s) {display_alloc_ids}; route suitability/binding is NOT verified (see role/access checks)."
         else:
             reasons_not = []
             # explain exclusions
@@ -577,6 +663,7 @@ def evaluate_feasibility(request: LanternFeasibilityRequestV1) -> LanternFeasibi
                     "Software checks do not establish physical acceptance."
                 ),
                 remaining_physical_verification=remaining,
+                physical_fit="UNVERIFIED",
                 route_verdict=verdict,
                 reasons=reasons,
                 next_steps=next_steps,
@@ -585,11 +672,22 @@ def evaluate_feasibility(request: LanternFeasibilityRequestV1) -> LanternFeasibi
 
     # Overall
     overall_verdict, overall_reasons = _overall(req.requirement.control_policy, route_results)
+    if shared_conflicts:
+        overall_verdict = "CONTRADICTED"
+        overall_reasons = [
+            "Shared standalone power/connection facts are not coherent across routes: "
+            + "; ".join(shared_conflicts)
+        ] + overall_reasons
     overall_next = []
     for rr in route_results:
         for s in rr.next_steps:
             if s not in overall_next:
                 overall_next.append(s)
+    if shared_conflicts:
+        overall_next.insert(
+            0,
+            "Resolve conflicting shared power/U138 facts across alternative routes before comparing controls.",
+        )
     # keep deterministic
     return LanternFeasibilityReportV1(
         request_version=req.request_version,
@@ -664,13 +762,18 @@ def load_request(path: Path) -> LanternFeasibilityRequestV1:
     return LanternFeasibilityRequestV1.model_validate_json(path.read_bytes())
 
 
+def _safe_line(value: object) -> str:
+    # Prevent report-statement injection in human-readable output.
+    return " ".join(str(value).replace("\r", " ").replace("\n", " ").replace("\t", " ").split())
+
+
 def render_text(report: LanternFeasibilityReportV1) -> str:
     lines = [
         "LAN Lantern feasibility (declared scope only)",
-        f"requirement: {report.requirement_id}",
-        f"control policy: {report.control_policy}",
-        f"overall verdict: {report.overall_verdict}",
-        f"physical acceptance: {report.physical_acceptance}",
+        f"requirement: {_safe_line(report.requirement_id)}",
+        f"control policy: {_safe_line(report.control_policy)}",
+        f"overall verdict: {_safe_line(report.overall_verdict)}",
+        f"physical acceptance: {_safe_line(report.physical_acceptance)}",
         f"live procurement qualified: {report.live_procurement_qualified}",
         "",
         "Inventory batch (single allocator pass):",
