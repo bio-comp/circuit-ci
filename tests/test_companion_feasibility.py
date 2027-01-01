@@ -2847,3 +2847,78 @@ def test_r4_04a_unallocated_conflicting_display_does_not_force_contradicted():
         assert all(c.status == "UNKNOWN" for c in r.access_checks)
     assert rep.overall_verdict == "MISSING_EVIDENCE"
     assert not any("conflicting" in reason.lower() for reason in rep.overall_reasons)
+
+
+def test_cli_valid_text_and_json_round_trip(tmp_path, capsys):
+    cand = b_candidate()
+    touch_decl = decl_with(
+        SUPPORTED,
+        board=preflight.BoardDeclaration(
+            board_model="FNK0104B", pcb_revision="R2", touch_variant="capacitive"
+        ),
+        capabilities=preflight.CapabilityDeclaration(display=True, page_controls=["touch"]),
+    )
+    request = base_request(
+        routes=[
+            route(
+                route_id="touch",
+                candidate=cand,
+                control="touch",
+                declaration=touch_decl,
+                display_ev="ev-display-ok",
+                control_ev="ev-touch-ok",
+                rev_ev="rev-b",
+            )
+        ],
+        evidence=[
+            clearance(
+                evidence_id="ev-display-ok",
+                subject="display_opening",
+                measured=True,
+                actual_mm=12.0,
+                applies_to_unit_id="unit-b-r2",
+            ),
+            clearance(
+                evidence_id="ev-touch-ok",
+                subject="touch_access",
+                measured=True,
+                actual_mm=12.0,
+                applies_to_unit_id="unit-b-r2",
+            ),
+        ],
+        revision_evidence=[
+            rev_evidence_record(
+                evidence_id="rev-b",
+                part={"manufacturer": "Freenove", "mpn": "FNK0104B"},
+                revision="R2",
+                applies_to_unit_id="unit-b-r2",
+            )
+        ],
+    )
+    p = tmp_path / "request.json"
+    p.write_text(request.model_dump_json())
+    from examples.build_cases.companion import feasibility as f
+
+    expected = f.evaluate_feasibility(request)
+    assert expected.overall_verdict == "SUPPORTED_FOR_DECLARED_SCOPE"
+    assert expected.physical_acceptance == "NOT_ESTABLISHED"
+    assert f.main([str(p)]) == 0
+    out = capsys.readouterr()
+    assert out.err == ""
+    assert out.out == f.render_text(expected)
+    assert f.main([str(p), "--json"]) == 0
+    out = capsys.readouterr()
+    assert out.err == ""
+    assert f.LanternFeasibilityReportV1.model_validate_json(out.out) == expected
+
+
+def test_cli_invalid_json_exit_code_and_error(tmp_path, capsys):
+    p = tmp_path / "invalid.json"
+    p.write_text('{"request_version":"v1","request_version":"v1"}')
+    from examples.build_cases.companion import feasibility as f
+
+    assert f.main([str(p)]) == 2
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert "invalid request:" in out.err.lower()
+    assert "duplicate" in out.err.lower()
