@@ -621,11 +621,14 @@ def _evidence_outcome(ev: ClearanceEvidenceV1) -> str:
 
 
 def _shared_observation_conflict(
-    routes: list[RouteSpecV1], clearance_by_id: dict[str, ClearanceEvidenceV1]
+    routes: list[RouteSpecV1],
+    clearance_by_id: dict[str, ClearanceEvidenceV1],
+    allocated_unit_ids: set[ExactIdentifier],
 ) -> str | None:
     # Reconcile applicable observations for the same (config, unit, subject, reference).
     # Unknown/absent is not contradictory by itself; affirmatively conflicting complete
-    # observations are contradictory (R4-02/R4-03).
+    # observations are contradictory (R4-02/R4-03). Only observations bound to an
+    # allocated unit are eligible for reconciliation.
     groups: dict[tuple[str, str, str, str], list[ClearanceEvidenceV1]] = {}
     seen_ids: set[ExactIdentifier] = set()
     for route in routes:
@@ -634,6 +637,8 @@ def _shared_observation_conflict(
             if ev.evidence_id in seen_ids:
                 continue
             seen_ids.add(ev.evidence_id)
+            if ev.applies_to_unit_id not in allocated_unit_ids:
+                continue
             key = (ev.board_configuration, ev.applies_to_unit_id, ev.subject, ev.reference)
             groups.setdefault(key, []).append(ev)
     for (configuration, unit_id, subject, reference), evs in groups.items():
@@ -775,7 +780,9 @@ def evaluate_feasibility(request: LanternFeasibilityRequestV1) -> LanternFeasibi
             if d.u138.model_dump() != first.u138.model_dump():
                 shared_conflicts.append("u138 power/UART facts differ across routes")
     # Shared/applicable observations must be evidence-consistent (R4-02/R4-03).
-    observation_conflict = _shared_observation_conflict(req.routes, clearance_by_id)
+    observation_conflict = _shared_observation_conflict(
+        req.routes, clearance_by_id, set(display_alloc_ids)
+    )
     if observation_conflict is not None:
         shared_conflicts.append(observation_conflict)
     shared_conflicts = list(dict.fromkeys(shared_conflicts))

@@ -106,13 +106,15 @@ def clearance(
     measured,
     actual_mm=None,
     required_min_mm=10.0,
-    internal_interference=None,
+    internal_interference="__UNSET__",
     board_configuration="cfg-synth",
     applies_to_unit_id="unit-b-r2",
     reference="synth",
 ):
-    if measured and internal_interference is None and actual_mm is not None:
-        internal_interference = False
+    # Default convenience: measured+actual_mm => absent interference unless explicitly set.
+    # Explicit None means unknown interference and must NOT be converted.
+    if internal_interference == "__UNSET__":
+        internal_interference = False if (measured and actual_mm is not None) else None
     return ClearanceEvidenceV1(
         evidence_id=evidence_id,
         subject=subject,
@@ -2753,3 +2755,95 @@ def test_r4_04_no_allocation_unrelated_measurements_not_qualified():
     )
     for c in rep2.routes[0].access_checks:
         assert c.status == "UNKNOWN"
+
+
+# --- R4-04A aggregate applicability ---
+
+
+def test_r4_04a_unallocated_conflicting_display_does_not_force_contradicted():
+    cand = b_candidate(revision="R2")
+    touch_decl = decl_with(
+        SUPPORTED,
+        board=preflight.BoardDeclaration(
+            board_model="FNK0104B", pcb_revision="R2", touch_variant="capacitive"
+        ),
+        capabilities=preflight.CapabilityDeclaration(display=True, page_controls=["touch"]),
+    )
+    boot_decl = decl_with(
+        SUPPORTED,
+        board=preflight.BoardDeclaration(
+            board_model="FNK0104B", pcb_revision="R2", touch_variant="capacitive"
+        ),
+        capabilities=preflight.CapabilityDeclaration(display=True, page_controls=["boot_button"]),
+    )
+    rev = [
+        rev_evidence_record(
+            evidence_id="rev-b",
+            part={"manufacturer": "Freenove", "mpn": "FNK0104B"},
+            revision="R2",
+            applies_to_unit_id="unit-b-r2",
+        )
+    ]
+    rep = evaluate_feasibility(
+        base_request(
+            units=[],
+            routes=[
+                route(
+                    route_id="touch",
+                    candidate=cand,
+                    control="touch",
+                    declaration=touch_decl,
+                    display_ev="ev-d1",
+                    control_ev="ev-t",
+                    rev_ev="rev-b",
+                ),
+                route(
+                    route_id="boot",
+                    candidate=cand,
+                    control="boot_button",
+                    declaration=boot_decl,
+                    display_ev="ev-d2",
+                    control_ev="ev-b",
+                    rev_ev="rev-b",
+                ),
+            ],
+            evidence=[
+                clearance(
+                    evidence_id="ev-d1",
+                    subject="display_opening",
+                    measured=True,
+                    actual_mm=12.0,
+                    applies_to_unit_id="unit-b-r2",
+                ),
+                clearance(
+                    evidence_id="ev-d2",
+                    subject="display_opening",
+                    measured=True,
+                    actual_mm=5.0,
+                    applies_to_unit_id="unit-b-r2",
+                ),
+                clearance(
+                    evidence_id="ev-t",
+                    subject="touch_access",
+                    measured=True,
+                    actual_mm=12.0,
+                    applies_to_unit_id="unit-b-r2",
+                ),
+                clearance(
+                    evidence_id="ev-b",
+                    subject="boot_button_access",
+                    measured=True,
+                    actual_mm=8.0,
+                    required_min_mm=6.0,
+                    applies_to_unit_id="unit-b-r2",
+                ),
+            ],
+            revision_evidence=rev,
+        )
+    )
+    # access checks are unqualified (no allocation), routes missing evidence, overall NOT contradicted by raw conflict
+    for r in rep.routes:
+        assert r.route_verdict == "MISSING_EVIDENCE"
+        assert all(c.status == "UNKNOWN" for c in r.access_checks)
+    assert rep.overall_verdict == "MISSING_EVIDENCE"
+    assert not any("conflicting" in reason.lower() for reason in rep.overall_reasons)
