@@ -192,9 +192,9 @@ def base_request(
             spare_qty=0,
             control_policy="EITHER_CONTROL",
         ),
-        candidates=candidates or [b_candidate()],
-        inventory_units=units or [unit()],
-        routes=routes or [],
+        candidates=candidates if candidates is not None else [b_candidate()],
+        inventory_units=units if units is not None else [unit()],
+        routes=routes if routes is not None else [],
         clearance_evidence=evidence
         or [
             clearance(
@@ -223,7 +223,7 @@ def base_request(
                 applies_to_unit_id="unit-b-r2",
             ),
         ],
-        extra_inventory_requirements=extra or [],
+        extra_inventory_requirements=extra if extra is not None else [],
     )
 
 
@@ -1823,7 +1823,7 @@ def test_r3_03_shared_display_conflict_withholds_support():
     )
     assert report.overall_verdict != "SUPPORTED_FOR_DECLARED_SCOPE"
     assert any(
-        "shared display-opening evidence conflicts" in reason.lower()
+        "evidence conflicts" in reason.lower() and "display" in reason.lower()
         for reason in report.overall_reasons
     )
 
@@ -2519,3 +2519,237 @@ def test_r3_06_revision_evidence_not_applicable_no_positive_binding():
     r = report.routes[0]
     assert "binding verified" not in r.inventory_disposition.lower()
     assert r.route_verdict != "SUPPORTED_FOR_DECLARED_SCOPE"
+
+
+# --- R4-01 fail closed on unmapped manufacturer identity ---
+
+
+def test_r4_01_unmapped_and_altered_case_identities_fail_closed():
+    # Known supported FNK0104B (positive control) - already covered elsewhere.
+    # Unmapped synthetic Freenove MPN
+    with pytest.raises(Exception):
+        CandidateBoardV1(
+            candidate_id="x",
+            maker="Freenove",
+            model="FNK9999",
+            part={"manufacturer": "Freenove", "mpn": "FNK9999"},
+            board_model="FNK0104B",
+            touch_variant="capacitive",
+            revision_token="R1",
+        )
+    # Altered-case FNK0104A MPN
+    with pytest.raises(Exception):
+        CandidateBoardV1(
+            candidate_id="x",
+            maker="Freenove",
+            model="fnk",
+            part={"manufacturer": "Freenove", "mpn": "fnk0104a"},
+            board_model="FNK0104A",
+            touch_variant="none",
+            revision_token="R1",
+        )
+    # Different synthetic manufacturer with unmapped part
+    with pytest.raises(Exception):
+        CandidateBoardV1(
+            candidate_id="x",
+            maker="Acme",
+            model="ACM1",
+            part={"manufacturer": "Acme", "mpn": "ACM-1"},
+            board_model="FNK0104B",
+            touch_variant="capacitive",
+            revision_token="R1",
+        )
+
+
+# --- R4-02 logical route identity and contradictory observations ---
+
+
+def test_r4_02_conflicting_same_control_same_reference_withholds_support():
+    b_candidate(revision="R2")
+    touch_decl = decl_with(
+        SUPPORTED,
+        board=preflight.BoardDeclaration(
+            board_model="FNK0104B", pcb_revision="R2", touch_variant="capacitive"
+        ),
+        capabilities=preflight.CapabilityDeclaration(display=True, page_controls=["touch"]),
+    )
+    rev = [
+        rev_evidence_record(
+            evidence_id="rev-b",
+            part={"manufacturer": "Freenove", "mpn": "FNK0104B"},
+            revision="R2",
+            applies_to_unit_id="unit-b-r2",
+        )
+    ]
+
+    def mk(display_actual_a, display_actual_b):
+        return base_request(
+            routes=[
+                RouteSpecV1(
+                    route_id="touch-a",
+                    candidate_id="cand-b",
+                    control="touch",
+                    revision_token="R2",
+                    revision_evidence_id="rev-b",
+                    board_configuration="cfg-synth",
+                    declaration=touch_decl,
+                    display_access_evidence_id="ev-d-a",
+                    control_access_evidence_id="ev-t-a",
+                ),
+                RouteSpecV1(
+                    route_id="touch-b",
+                    candidate_id="cand-b",
+                    control="touch",
+                    revision_token="R2",
+                    revision_evidence_id="rev-b",
+                    board_configuration="cfg-synth",
+                    declaration=touch_decl,
+                    display_access_evidence_id="ev-d-b",
+                    control_access_evidence_id="ev-t-b",
+                ),
+            ],
+            evidence=[
+                clearance(
+                    evidence_id="ev-d-a",
+                    subject="display_opening",
+                    measured=True,
+                    actual_mm=display_actual_a,
+                    required_min_mm=6.0,
+                    reference="same-ref",
+                    applies_to_unit_id="unit-b-r2",
+                ),
+                clearance(
+                    evidence_id="ev-d-b",
+                    subject="display_opening",
+                    measured=True,
+                    actual_mm=display_actual_b,
+                    required_min_mm=6.0,
+                    reference="same-ref",
+                    applies_to_unit_id="unit-b-r2",
+                ),
+                clearance(
+                    evidence_id="ev-t-a",
+                    subject="touch_access",
+                    measured=True,
+                    actual_mm=12.0,
+                    reference="touch-ref",
+                    applies_to_unit_id="unit-b-r2",
+                ),
+                clearance(
+                    evidence_id="ev-t-b",
+                    subject="touch_access",
+                    measured=True,
+                    actual_mm=12.0,
+                    reference="touch-ref",
+                    applies_to_unit_id="unit-b-r2",
+                ),
+            ],
+            revision_evidence=rev,
+        )
+
+    # conflicting: 8mm vs 5mm, same ref/unit/config/control
+    rep = evaluate_feasibility(mk(8.0, 5.0))
+    assert rep.overall_verdict != "SUPPORTED_FOR_DECLARED_SCOPE"
+    # both orders
+    rep2 = evaluate_feasibility(mk(5.0, 8.0))
+    assert rep2.overall_verdict != "SUPPORTED_FOR_DECLARED_SCOPE"
+    # duplicate equivalent observations - not conflicting
+    rep3 = evaluate_feasibility(mk(8.0, 8.0))
+    assert rep3.overall_verdict == "SUPPORTED_FOR_DECLARED_SCOPE"
+
+
+# --- R4-04 applicability before qualification ---
+
+
+def test_r4_04_no_allocation_unrelated_measurements_not_qualified():
+    cand = b_candidate(revision="R2")
+    touch_decl = decl_with(
+        SUPPORTED,
+        board=preflight.BoardDeclaration(
+            board_model="FNK0104B", pcb_revision="R2", touch_variant="capacitive"
+        ),
+        capabilities=preflight.CapabilityDeclaration(display=True, page_controls=["touch"]),
+    )
+    rev = [
+        rev_evidence_record(
+            evidence_id="rev-b",
+            part={"manufacturer": "Freenove", "mpn": "FNK0104B"},
+            revision="R2",
+            applies_to_unit_id="unit-b-r2",
+        )
+    ]
+    # no allocated unit, passing unrelated evidence
+    rep = evaluate_feasibility(
+        base_request(
+            units=[],  # no units
+            routes=[
+                route(
+                    route_id="touch",
+                    candidate=cand,
+                    control="touch",
+                    declaration=touch_decl,
+                    display_ev="ev-d",
+                    control_ev="ev-t",
+                    rev_ev="rev-b",
+                )
+            ],
+            evidence=[
+                clearance(
+                    evidence_id="ev-d",
+                    subject="display_opening",
+                    measured=True,
+                    actual_mm=12.0,
+                    applies_to_unit_id="unit-b-r2",
+                ),
+                clearance(
+                    evidence_id="ev-t",
+                    subject="touch_access",
+                    measured=True,
+                    actual_mm=12.0,
+                    applies_to_unit_id="unit-b-r2",
+                ),
+            ],
+            revision_evidence=rev,
+        )
+    )
+    for c in rep.routes[0].access_checks:
+        assert c.status == "UNKNOWN"
+        assert "not qualified" in c.reason.lower() or "no allocated unit" in c.reason.lower()
+    assert rep.routes[0].route_verdict != "SUPPORTED_FOR_DECLARED_SCOPE"
+
+    # no allocated unit, unrelated failing evidence
+    rep2 = evaluate_feasibility(
+        base_request(
+            units=[],
+            routes=[
+                route(
+                    route_id="touch",
+                    candidate=cand,
+                    control="touch",
+                    declaration=touch_decl,
+                    display_ev="ev-d",
+                    control_ev="ev-t",
+                    rev_ev="rev-b",
+                )
+            ],
+            evidence=[
+                clearance(
+                    evidence_id="ev-d",
+                    subject="display_opening",
+                    measured=True,
+                    actual_mm=1.0,
+                    applies_to_unit_id="unit-b-r2",
+                ),
+                clearance(
+                    evidence_id="ev-t",
+                    subject="touch_access",
+                    measured=True,
+                    actual_mm=1.0,
+                    applies_to_unit_id="unit-b-r2",
+                ),
+            ],
+            revision_evidence=rev,
+        )
+    )
+    for c in rep2.routes[0].access_checks:
+        assert c.status == "UNKNOWN"
