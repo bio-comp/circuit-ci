@@ -650,17 +650,18 @@ def _shared_observation_conflict(
                 f"{configuration}, unit {unit_id}, reference {reference} "
                 f"(shared {label} evidence conflicts)"
             )
-        # conflicting complete measurements (different measured values) with no unknowns
+        # conflicting complete measurements are contradictory even when an incomplete observation exists (R5-01).
         measured_vals = {
             e.actual_mm
             for e in evs
             if e.measured and e.actual_mm is not None and e.internal_interference is False
         }
-        if len(measured_vals) > 1 and "UNKNOWN" not in outcomes:
-            # same reference but different adequate/actual values - treat as conflicting observation
+        if len(measured_vals) > 1:
+            label = subject.replace("_", "-")
             return (
                 f"conflicting applicable {subject} observations for configuration "
-                f"{configuration}, unit {unit_id}, reference {reference}"
+                f"{configuration}, unit {unit_id}, reference {reference} "
+                f"(shared {label} evidence conflicts)"
             )
     return None
 

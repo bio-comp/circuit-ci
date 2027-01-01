@@ -2922,3 +2922,184 @@ def test_cli_invalid_json_exit_code_and_error(tmp_path, capsys):
     assert out.out == ""
     assert "invalid request:" in out.err.lower()
     assert "duplicate" in out.err.lower()
+
+
+def test_r5_01_conflicting_complete_measurements_not_suppressed_by_unknown():
+    cand = b_candidate(revision="R2")
+    touch_decl = decl_with(
+        SUPPORTED,
+        board=preflight.BoardDeclaration(
+            board_model="FNK0104B", pcb_revision="R2", touch_variant="capacitive"
+        ),
+        capabilities=preflight.CapabilityDeclaration(display=True, page_controls=["touch"]),
+    )
+    boot_decl = decl_with(
+        SUPPORTED,
+        board=preflight.BoardDeclaration(
+            board_model="FNK0104B", pcb_revision="R2", touch_variant="capacitive"
+        ),
+        capabilities=preflight.CapabilityDeclaration(display=True, page_controls=["boot_button"]),
+    )
+    rev = [
+        rev_evidence_record(
+            evidence_id="rev-b",
+            part={"manufacturer": "Freenove", "mpn": "FNK0104B"},
+            revision="R2",
+            applies_to_unit_id="unit-b-r2",
+        )
+    ]
+
+    def mk(display_evs):
+        return evaluate_feasibility(
+            base_request(
+                routes=[
+                    route(
+                        route_id="touch",
+                        candidate=cand,
+                        control="touch",
+                        declaration=touch_decl,
+                        display_ev="ev-d1",
+                        control_ev="ev-t",
+                        rev_ev="rev-b",
+                    ),
+                    route(
+                        route_id="boot",
+                        candidate=cand,
+                        control="boot_button",
+                        declaration=boot_decl,
+                        display_ev="ev-d2",
+                        control_ev="ev-b",
+                        rev_ev="rev-b",
+                    ),
+                ],
+                evidence=display_evs
+                + [
+                    clearance(
+                        evidence_id="ev-t",
+                        subject="touch_access",
+                        measured=True,
+                        actual_mm=12.0,
+                        applies_to_unit_id="unit-b-r2",
+                    ),
+                    clearance(
+                        evidence_id="ev-b",
+                        subject="boot_button_access",
+                        measured=True,
+                        actual_mm=8.0,
+                        required_min_mm=6.0,
+                        applies_to_unit_id="unit-b-r2",
+                    ),
+                ],
+                revision_evidence=rev,
+            )
+        )
+
+    complete_12_20 = [
+        clearance(
+            evidence_id="ev-d1",
+            subject="display_opening",
+            measured=True,
+            actual_mm=12.0,
+            applies_to_unit_id="unit-b-r2",
+        ),
+        clearance(
+            evidence_id="ev-d2",
+            subject="display_opening",
+            measured=True,
+            actual_mm=20.0,
+            applies_to_unit_id="unit-b-r2",
+        ),
+    ]
+    unknown = ClearanceEvidenceV1(
+        evidence_id="ev-d3",
+        subject="display_opening",
+        board_configuration="cfg-synth",
+        applies_to_unit_id="unit-b-r2",
+        reference="synth",
+        unit="mm",
+        required_min_mm=10.0,
+        actual_mm=None,
+        measured=False,
+        comparison_rule="actual_mm >= required_min_mm and internal_interference is false",
+        internal_interference=None,
+    )
+
+    # Complete observations 12mm and 20mm (both adequate, but conflicting measurements) => CONTRADICTED
+    r = mk(complete_12_20)
+    assert r.overall_verdict == "CONTRADICTED"
+    assert any("conflicting" in reason.lower() for reason in r.overall_reasons)
+
+    # Same complete observations plus unknown => established contradiction retained
+    r2 = mk(complete_12_20 + [unknown])
+    assert r2.overall_verdict == "CONTRADICTED"
+    assert any("conflicting" in reason.lower() for reason in r2.overall_reasons)
+
+    # Order independence
+    r3 = mk(list(reversed(complete_12_20)) + [unknown])
+    assert r3.overall_verdict == "CONTRADICTED"
+
+    # PASS + UNKNOWN: no invented contradiction
+    r4 = mk(
+        [
+            clearance(
+                evidence_id="ev-d1",
+                subject="display_opening",
+                measured=True,
+                actual_mm=12.0,
+                applies_to_unit_id="unit-b-r2",
+            ),
+            clearance(
+                evidence_id="ev-d2",
+                subject="display_opening",
+                measured=True,
+                actual_mm=12.0,
+                applies_to_unit_id="unit-b-r2",
+            ),
+            unknown,
+        ]
+    )
+    assert r4.overall_verdict == "SUPPORTED_FOR_DECLARED_SCOPE"
+
+    # PASS + FAIL + UNKNOWN: established contradiction retained
+    r5 = mk(
+        [
+            clearance(
+                evidence_id="ev-d1",
+                subject="display_opening",
+                measured=True,
+                actual_mm=12.0,
+                applies_to_unit_id="unit-b-r2",
+            ),
+            clearance(
+                evidence_id="ev-d2",
+                subject="display_opening",
+                measured=True,
+                actual_mm=5.0,
+                applies_to_unit_id="unit-b-r2",
+            ),
+            unknown,
+        ]
+    )
+    assert r5.overall_verdict == "CONTRADICTED"
+
+    # Equivalent complete measurements + UNKNOWN: no invented contradiction
+    r6 = mk(
+        [
+            clearance(
+                evidence_id="ev-d1",
+                subject="display_opening",
+                measured=True,
+                actual_mm=12.0,
+                applies_to_unit_id="unit-b-r2",
+            ),
+            clearance(
+                evidence_id="ev-d2",
+                subject="display_opening",
+                measured=True,
+                actual_mm=12.0,
+                applies_to_unit_id="unit-b-r2",
+            ),
+            unknown,
+        ]
+    )
+    assert r6.overall_verdict == "SUPPORTED_FOR_DECLARED_SCOPE"
