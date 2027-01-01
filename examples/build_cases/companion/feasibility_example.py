@@ -21,6 +21,7 @@ from examples.build_cases.companion.feasibility import (
     ClearanceEvidenceV1,
     DisplayRequirementV1,
     LanternFeasibilityRequestV1,
+    RevisionEvidenceV1,
     RouteSpecV1,
     evaluate_feasibility,
     render_text,
@@ -105,6 +106,16 @@ def main() -> None:
                 display_access_evidence_id="ev-display",
                 control_access_evidence_id="ev-boot",
             ),
+        ],
+        revision_evidence=[
+            RevisionEvidenceV1(
+                evidence_id="rev-evidence-synth",
+                part=PartKeyV1(manufacturer="Freenove", mpn="FNK0104B"),
+                revision="REV-A-SYNTH",
+                applies_to_unit_id="unit-synth-1",
+                board_configuration="cfg-synth-enclosure-a",
+                source="synthetic-manufacturer-record",
+            )
         ],
         clearance_evidence=[
             ClearanceEvidenceV1(

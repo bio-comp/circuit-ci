@@ -18,7 +18,7 @@ if __package__ in {None, ""}:
         sys.path.insert(0, str(_repo))
 
 
-from pydantic import Field, model_validator
+from pydantic import Field, ValidationInfo, field_validator, model_validator
 
 from circuit_ci.core.schemas import NonblankText, StrictStateModel
 from circuit_ci.core.sourcing import (
@@ -45,6 +45,24 @@ OverallVerdict = Literal["SUPPORTED_FOR_DECLARED_SCOPE", "CONTRADICTED", "MISSIN
 
 
 _COMPARISON_RULE = "actual_mm >= required_min_mm and internal_interference is false"
+
+# Example-local manufacturer board reference: maker + part key -> board model -> touch variant.
+# FNK0104A is the non-touch model; FNK0104B is the capacitive-touch model.
+MANUFACTURER_BOARD_REFERENCE: dict[tuple[str, str], tuple[str, Literal["capacitive", "none"]]] = {
+    ("Freenove", "FNK0104A"): ("FNK0104A", "none"),
+    ("Freenove", "FNK0104B"): ("FNK0104B", "capacitive"),
+}
+
+
+class RevisionEvidenceV1(StrictStateModel):
+    """Typed revision evidence bound to a part, revision, unit and configuration."""
+
+    evidence_id: ExactIdentifier
+    part: PartKeyV1
+    revision: ExactIdentifier
+    applies_to_unit_id: ExactIdentifier
+    board_configuration: ExactIdentifier
+    source: NonblankText
 
 
 class ClearanceEvidenceV1(StrictStateModel):
@@ -78,6 +96,30 @@ class CandidateBoardV1(StrictStateModel):
     board_model: Literal["FNK0104A", "FNK0104B"] | None = None
     touch_variant: Literal["capacitive", "none", "unknown"]
     revision_token: ExactIdentifier | None = None
+
+    @model_validator(mode="after")
+    def _coherent_identity(self) -> "CandidateBoardV1":
+        # Maker must match the part manufacturer.
+        if self.maker != self.part.manufacturer:
+            raise ValueError(
+                f"candidate maker {self.maker!r} does not match part manufacturer "
+                f"{self.part.manufacturer!r}"
+            )
+        # Manufacturer reference binds part key to board model and touch variant.
+        reference = MANUFACTURER_BOARD_REFERENCE.get((self.maker, self.part.mpn))
+        if reference is not None:
+            expected_model, expected_touch = reference
+            if self.board_model is not None and self.board_model != expected_model:
+                raise ValueError(
+                    f"candidate board model {self.board_model!r} conflicts with the manufacturer "
+                    f"reference for {self.part.mpn} ({expected_model!r})"
+                )
+            if self.touch_variant != expected_touch:
+                raise ValueError(
+                    f"candidate touch variant {self.touch_variant!r} conflicts with the manufacturer "
+                    f"reference for {self.part.mpn} ({expected_touch!r})"
+                )
+        return self
 
 
 class RouteSpecV1(StrictStateModel):
@@ -118,6 +160,15 @@ class DisplayRequirementV1(StrictStateModel):
     spare_qty: Literal[0]
     control_policy: ControlPolicy
 
+    @field_validator("required_qty", "spare_qty", mode="before")
+    @classmethod
+    def _require_exact_integer(cls, value: object, info: ValidationInfo) -> object:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(
+                f"{info.field_name} must be an exact integer, not {type(value).__name__}"
+            )
+        return value
+
 
 class LanternFeasibilityRequestV1(StrictStateModel):
     request_version: Literal["v1"]
@@ -126,6 +177,8 @@ class LanternFeasibilityRequestV1(StrictStateModel):
     inventory_units: list[InventoryUnitV1]
     routes: list[RouteSpecV1]
     clearance_evidence: list[ClearanceEvidenceV1]
+    # Typed revision evidence records; route revision_evidence_id must resolve to one.
+    revision_evidence: list[RevisionEvidenceV1] = Field(default_factory=list)
     # Optional extra demands in the same inventory batch (e.g. two-demand control).
     extra_inventory_requirements: list[InventoryRequirementV1] = Field(default_factory=list)
 
@@ -141,7 +194,9 @@ class LanternFeasibilityRequestV1(StrictStateModel):
         ev_ids = [e.evidence_id for e in self.clearance_evidence]
         if len(set(ev_ids)) != len(ev_ids):
             raise ValueError("duplicate clearance evidence_id")
-        ev_map = {e.evidence_id: e for e in self.clearance_evidence}
+        rev_ids = [e.evidence_id for e in self.revision_evidence]
+        if len(set(rev_ids)) != len(rev_ids):
+            raise ValueError("duplicate revision evidence_id")
         req_ids = {self.requirement.requirement_id} | {
             r.requirement_id for r in self.extra_inventory_requirements
         }
@@ -157,16 +212,30 @@ class LanternFeasibilityRequestV1(StrictStateModel):
             cand = cand_map[route.candidate_id]
             if route.revision_token != cand.revision_token:
                 raise ValueError("route revision_token must match candidate revision_token")
-            if route.display_access_evidence_id not in ev_map:
+            if route.display_access_evidence_id not in {
+                e.evidence_id for e in self.clearance_evidence
+            }:
                 raise ValueError(
                     f"dangling display_access_evidence_id: {route.display_access_evidence_id}"
                 )
-            if route.control_access_evidence_id not in ev_map:
+            if route.control_access_evidence_id not in {
+                e.evidence_id for e in self.clearance_evidence
+            }:
                 raise ValueError(
                     f"dangling control_access_evidence_id: {route.control_access_evidence_id}"
                 )
-            display_ev = ev_map[route.display_access_evidence_id]
-            control_ev = ev_map[route.control_access_evidence_id]
+            if route.revision_evidence_id not in {e.evidence_id for e in self.revision_evidence}:
+                raise ValueError(f"dangling revision_evidence_id: {route.revision_evidence_id}")
+            display_ev = next(
+                e
+                for e in self.clearance_evidence
+                if e.evidence_id == route.display_access_evidence_id
+            )
+            control_ev = next(
+                e
+                for e in self.clearance_evidence
+                if e.evidence_id == route.control_access_evidence_id
+            )
             if display_ev.subject != "display_opening":
                 raise ValueError(
                     "display_access_evidence_id must reference display_opening evidence"
@@ -266,11 +335,54 @@ def _inventory_req(r: DisplayRequirementV1) -> InventoryRequirementV1:
     )
 
 
+def _unit_by_id(units: list[InventoryUnitV1]) -> dict[str, InventoryUnitV1]:
+    return {u.unit_id: u for u in units}
+
+
+def _candidate_by_id(candidates: list[CandidateBoardV1]) -> dict[str, CandidateBoardV1]:
+    return {c.candidate_id: c for c in candidates}
+
+
+def _clearance_by_id(evidence: list[ClearanceEvidenceV1]) -> dict[str, ClearanceEvidenceV1]:
+    return {e.evidence_id: e for e in evidence}
+
+
+def _revision_evidence_by_id(
+    evidence: list[RevisionEvidenceV1],
+) -> dict[str, RevisionEvidenceV1]:
+    return {e.evidence_id: e for e in evidence}
+
+
+def _set_access_failure(
+    access: list[AccessCheckV1],
+    subject: Literal["display_opening", "boot_button_access", "touch_access"],
+    evidence_id: ExactIdentifier,
+    reason: NonblankText,
+    next_step: NonblankText,
+) -> None:
+    """Record one unambiguous disposition per subject: a binding failure overrides any PASS."""
+    for check in access:
+        if check.subject == subject:
+            check.status = "FAIL"
+            check.reason = reason
+            check.next_step = next_step
+            return
+    access.append(
+        AccessCheckV1(
+            evidence_id=evidence_id,
+            subject=subject,
+            status="FAIL",
+            reason=reason,
+            next_step=next_step,
+        )
+    )
+
+
 def _access_check(
     ev: ClearanceEvidenceV1,
     subject: Literal["display_opening", "boot_button_access", "touch_access"],
 ) -> AccessCheckV1:
-    # Interference is a failure even when measurement is missing (established failure survives missing obs).
+    # Established interference is a failure even when measurement is missing.
     if ev.internal_interference is True:
         actual = (
             f"actual {ev.actual_mm}{ev.unit}, required >= {ev.required_min_mm}{ev.unit}"
@@ -283,7 +395,7 @@ def _access_check(
             status="FAIL",
             reason=(
                 f"{subject} fails: internal interference present ({actual}; "
-                f"ref {_safe_line(ev.reference)}; rule: {_COMPARISON_RULE})."
+                f"ref {ev.reference}; rule: {_COMPARISON_RULE})."
             ),
             next_step=f"Remove internal interference or reroute/control path for {subject}; remeasure.",
         )
@@ -298,26 +410,11 @@ def _access_check(
             ),
             next_step=(
                 f"Measure {subject} actual clearance in {ev.unit} against reference "
-                f"'{_safe_line(ev.reference)}' using rule: {_COMPARISON_RULE}."
-            ),
-        )
-    # Complete modeled check requires affirmative interference evidence.
-    if ev.internal_interference is None:
-        return AccessCheckV1(
-            evidence_id=ev.evidence_id,
-            subject=subject,
-            status="UNKNOWN",
-            reason=(
-                f"{subject} dimensions measured ({ev.actual_mm}{ev.unit} vs required "
-                f"{ev.required_min_mm}{ev.unit}, ref {_safe_line(ev.reference)}) but internal interference "
-                "is unknown; complete modeled access check is unproven."
-            ),
-            next_step=(
-                f"Record internal interference (true/false) for {subject} at reference "
-                f"'{_safe_line(ev.reference)}' using rule: {_COMPARISON_RULE}."
+                f"'{ev.reference}' using rule: {_COMPARISON_RULE}."
             ),
         )
     meets = ev.actual_mm >= ev.required_min_mm
+    # A measured shortfall is a failure regardless of unknown interference.
     if not meets:
         return AccessCheckV1(
             evidence_id=ev.evidence_id,
@@ -328,6 +425,22 @@ def _access_check(
                 f"{ev.required_min_mm}{ev.unit} ({ev.reference}; rule: {_COMPARISON_RULE})."
             ),
             next_step=f"Provide >= {ev.required_min_mm}{ev.unit} {subject} clearance or change control/enclosure.",
+        )
+    # Adequate dimensions with unknown interference cannot confirm access.
+    if ev.internal_interference is None:
+        return AccessCheckV1(
+            evidence_id=ev.evidence_id,
+            subject=subject,
+            status="UNKNOWN",
+            reason=(
+                f"{subject} dimensions measured ({ev.actual_mm}{ev.unit} vs required "
+                f"{ev.required_min_mm}{ev.unit}, ref {ev.reference}) but internal interference "
+                "is unknown; complete modeled access check is unproven."
+            ),
+            next_step=(
+                f"Record internal interference (true/false) for {subject} at reference "
+                f"'{ev.reference}' using rule: {_COMPARISON_RULE}."
+            ),
         )
     return AccessCheckV1(
         evidence_id=ev.evidence_id,
@@ -342,23 +455,12 @@ def _access_check(
     )
 
 
-def _unit_by_id(units: list[InventoryUnitV1]) -> dict[str, InventoryUnitV1]:
-    return {u.unit_id: u for u in units}
-
-
-def _candidate_by_id(candidates: list[CandidateBoardV1]) -> dict[str, CandidateBoardV1]:
-    return {c.candidate_id: c for c in candidates}
-
-
-def _ev_by_id(evidence: list[ClearanceEvidenceV1]) -> dict[str, ClearanceEvidenceV1]:
-    return {e.evidence_id: e for e in evidence}
-
-
 def _role_suitability(
     route: RouteSpecV1,
     candidate: CandidateBoardV1,
     allocated: list[InventoryUnitV1],
     requirement: DisplayRequirementV1,
+    revision_evidence: list[RevisionEvidenceV1],
 ) -> tuple[bool | None, str]:
     # Check allocated units are the actual requested part and revision.
     if candidate.revision_token is None or route.revision_token is None:
@@ -388,9 +490,33 @@ def _role_suitability(
             problems.append(f"allocated unit {unit.unit_id} does not match requirement revision")
         if unit.revision != route.revision_token:
             problems.append(f"allocated unit {unit.unit_id} does not match route revision token")
+    # Revision evidence must resolve to an applicable typed record bound to the part,
+    # revision, allocated unit and configuration. An arbitrary identifier is not provenance.
+    rev_by_id = _revision_evidence_by_id(revision_evidence)
+    rev = rev_by_id.get(route.revision_evidence_id)
+    if rev is None:
+        problems.append(
+            f"revision evidence {route.revision_evidence_id!r} does not resolve to a typed record"
+        )
+    else:
+        if rev.part != candidate.part:
+            problems.append(
+                f"revision evidence part {rev.part.manufacturer} {rev.part.mpn} does not match candidate part"
+            )
+        if rev.revision != route.revision_token:
+            problems.append(
+                f"revision evidence revision {rev.revision!r} does not match route revision token {route.revision_token!r}"
+            )
+        if rev.board_configuration != route.board_configuration:
+            problems.append(
+                f"revision evidence configuration {rev.board_configuration!r} does not match route configuration {route.board_configuration!r}"
+            )
+        if rev.applies_to_unit_id not in [u.unit_id for u in allocated]:
+            problems.append(
+                f"revision evidence unit {rev.applies_to_unit_id!r} is not an allocated unit"
+            )
     if problems:
         return False, "Role/identity binding failed: " + "; ".join(problems)
-    # Revision evidence is the synthetic exact token binding; preflight pcb_revision text is not proof.
     if route.control == "touch":
         if candidate.touch_variant == "none":
             return False, "Candidate has no touch variant; touch route is technically unsuitable."
@@ -462,10 +588,97 @@ def _route_verdict(
     return "SUPPORTED_FOR_DECLARED_SCOPE", reasons
 
 
+def _shared_display_conflict(
+    routes: list[RouteSpecV1], clearance_by_id: dict[str, ClearanceEvidenceV1]
+) -> str | None:
+    # Shared mandatory display-opening evidence must be coherent across routes for the
+    # same board configuration and allocated unit. Distinct subjects/configurations are
+    # never merged.
+    groups: dict[tuple[str, str], list[ClearanceEvidenceV1]] = {}
+    seen_ids: set[ExactIdentifier] = set()
+    for route in routes:
+        ev = clearance_by_id[route.display_access_evidence_id]
+        if ev.subject != "display_opening" or ev.evidence_id in seen_ids:
+            continue
+        seen_ids.add(ev.evidence_id)
+        groups.setdefault((ev.board_configuration, ev.applies_to_unit_id), []).append(ev)
+    for (configuration, unit_id), evs in groups.items():
+        adequate = [
+            e
+            for e in evs
+            if e.measured
+            and e.actual_mm is not None
+            and e.actual_mm >= e.required_min_mm
+            and e.internal_interference is False
+        ]
+        not_adequate = [e for e in evs if e not in adequate]
+        if adequate and not_adequate:
+            return (
+                f"shared display-opening evidence conflicts for configuration "
+                f"{configuration} and unit {unit_id}"
+            )
+    return None
+
+
+def _route_permitted(control_policy: ControlPolicy, route: RouteResultV1) -> bool:
+    if control_policy == "TOUCH_MANDATORY":
+        return route.control == "touch"
+    return True  # EITHER_CONTROL permits touch or boot
+
+
+def _overall(
+    control_policy: ControlPolicy, routes: list[RouteResultV1]
+) -> tuple[OverallVerdict, list[str]]:
+    if not routes:
+        return "MISSING_EVIDENCE", ["No routes evaluated."]
+    permitted = [r for r in routes if _route_permitted(control_policy, r)]
+    if not permitted:
+        return "CONTRADICTED", ["No route is permitted by the control policy."]
+    supported = [r for r in permitted if r.route_verdict == "SUPPORTED_FOR_DECLARED_SCOPE"]
+    contradicted = [r for r in permitted if r.route_verdict == "CONTRADICTED"]
+    unresolved = [r for r in permitted if r.route_verdict == "MISSING_EVIDENCE"]
+    if supported:
+        # narrow conditional result
+        reasons = [
+            f"Control policy {control_policy}: supported route(s) {[r.route_id for r in supported]} satisfy declared scope; "
+            "result is narrow/conditional (physical_acceptance NOT_ESTABLISHED, live_procurement_qualified False)."
+        ]
+        if unresolved:
+            reasons.append(
+                f"Unresolved permitted route(s) remain: {[r.route_id for r in unresolved]}."
+            )
+        if contradicted:
+            reasons.append(
+                f"Contradicted permitted route(s): {[r.route_id for r in contradicted]}."
+            )
+        # also note non-permitted routes evaluated
+        non_permitted = [r for r in routes if not _route_permitted(control_policy, r)]
+        if non_permitted:
+            reasons.append(
+                f"Non-permitted route(s) (not satisfying policy) present: {[r.route_id for r in non_permitted]}."
+            )
+        return "SUPPORTED_FOR_DECLARED_SCOPE", reasons
+    if contradicted and not unresolved:
+        return "CONTRADICTED", [
+            f"Control policy {control_policy}: every permitted route is contradicted: {[r.route_id for r in contradicted]}."
+        ]
+    # none supported and some unresolved
+    reasons = [
+        f"Control policy {control_policy}: no permitted route is supported for declared scope."
+    ]
+    if unresolved:
+        reasons.append(
+            f"Unresolved permitted route(s) withhold support: {[r.route_id for r in unresolved]}."
+        )
+    if contradicted:
+        reasons.append(f"Contradicted permitted route(s): {[r.route_id for r in contradicted]}.")
+    return "MISSING_EVIDENCE", reasons
+
+
 def evaluate_feasibility(request: LanternFeasibilityRequestV1) -> LanternFeasibilityReportV1:
     req = LanternFeasibilityRequestV1.model_validate(request)
     cand_map = _candidate_by_id(req.candidates)
-    ev_map = _ev_by_id(req.clearance_evidence)
+    clearance_by_id = _clearance_by_id(req.clearance_evidence)
     units_by_id = _unit_by_id(req.inventory_units)
 
     # One global allocation pass for the whole batch.
@@ -509,7 +722,7 @@ def evaluate_feasibility(request: LanternFeasibilityRequestV1) -> LanternFeasibi
         else "unknown"
     )
 
-    # F4: alternative controls must share coherent standalone power/connection facts.
+    # Shared configuration coherence across alternative controls.
     shared_conflicts: list[str] = []
     if req.routes:
         first = req.routes[0].declaration
@@ -521,13 +734,17 @@ def evaluate_feasibility(request: LanternFeasibilityRequestV1) -> LanternFeasibi
                 shared_conflicts.append("power facts differ across routes")
             if d.u138.model_dump() != first.u138.model_dump():
                 shared_conflicts.append("u138 power/UART facts differ across routes")
+    # Shared mandatory display-opening evidence must be coherent across routes.
+    display_conflict = _shared_display_conflict(req.routes, clearance_by_id)
+    if display_conflict is not None:
+        shared_conflicts.append(display_conflict)
     shared_conflicts = list(dict.fromkeys(shared_conflicts))
 
     route_results: list[RouteResultV1] = []
     for route in req.routes:
         candidate = cand_map[route.candidate_id]
-        display_ev = ev_map[route.display_access_evidence_id]
-        control_ev = ev_map[route.control_access_evidence_id]
+        display_ev = clearance_by_id[route.display_access_evidence_id]
+        control_ev = clearance_by_id[route.control_access_evidence_id]
         # Explicit clearances: display opening and selected control.
         control_subject: Literal["touch_access", "boot_button_access"] = (
             "boot_button_access" if route.control == "boot_button" else "touch_access"
@@ -537,6 +754,8 @@ def evaluate_feasibility(request: LanternFeasibilityRequestV1) -> LanternFeasibi
             _access_check(control_ev, control_subject),
         ]
         # Evidence must be bound to the allocated unit and coherent configuration.
+        # A binding failure records one FAIL disposition for the subject; it never coexists
+        # with a passing access check for the same subject.
         checks_to_bind: list[
             tuple[
                 ClearanceEvidenceV1,
@@ -548,31 +767,27 @@ def evaluate_feasibility(request: LanternFeasibilityRequestV1) -> LanternFeasibi
         ]
         for ev, subj in checks_to_bind:
             if ev.subject != subj or ev.board_configuration != route.board_configuration:
-                access.append(
-                    AccessCheckV1(
-                        evidence_id=ev.evidence_id,
-                        subject=subj,
-                        status="FAIL",
-                        reason=f"{subj} evidence binding mismatch (subject/configuration).",
-                        next_step="Provide evidence bound to the correct subject and board/enclosure configuration.",
-                    )
+                _set_access_failure(
+                    access,
+                    subj,
+                    ev.evidence_id,
+                    f"{subj} evidence binding mismatch (subject/configuration).",
+                    "Provide evidence bound to the correct subject and board/enclosure configuration.",
                 )
             if inventory_covered and ev.applies_to_unit_id not in display_alloc_ids:
-                access.append(
-                    AccessCheckV1(
-                        evidence_id=ev.evidence_id,
-                        subject=subj,
-                        status="FAIL",
-                        reason=f"{subj} evidence is not bound to allocated unit(s) {display_alloc_ids} (stale or unrelated unit evidence).",
-                        next_step="Rebind evidence to the actual allocated physical unit or remeasure that unit.",
-                    )
+                _set_access_failure(
+                    access,
+                    subj,
+                    ev.evidence_id,
+                    f"{subj} evidence is not bound to allocated unit(s) {display_alloc_ids} (stale or unrelated unit evidence).",
+                    "Rebind evidence to the actual allocated physical unit or remeasure that unit.",
                 )
             if not inventory_covered:
                 # No allocated unit to bind to; evidence cannot establish a positive.
                 pass
         preflight_report = evaluate(route.declaration)
         role_ok, role_reason = _role_suitability(
-            route, candidate, display_alloc_units, req.requirement
+            route, candidate, display_alloc_units, req.requirement, req.revision_evidence
         )
         # inventory disposition (raw coverage preserved separately from route suitability/binding)
         if inventory_covered:
@@ -670,11 +885,16 @@ def evaluate_feasibility(request: LanternFeasibilityRequestV1) -> LanternFeasibi
     # Overall
     overall_verdict, overall_reasons = _overall(req.requirement.control_policy, route_results)
     if shared_conflicts:
+        # Shared electrical contradictions cannot be concealed by another control alternative;
+        # verdict and reasons must remain mutually consistent (no support-satisfies reason).
         overall_verdict = "CONTRADICTED"
         overall_reasons = [
-            "Shared standalone power/connection facts are not coherent across routes: "
-            + "; ".join(shared_conflicts)
-        ] + overall_reasons
+            "Shared standalone facts are not coherent across routes: " + "; ".join(shared_conflicts)
+        ] + [
+            r
+            for r in overall_reasons
+            if "satisfy declared scope" not in r and "supported route(s)" not in r
+        ]
     overall_next = []
     for rr in route_results:
         for s in rr.next_steps:
@@ -683,7 +903,7 @@ def evaluate_feasibility(request: LanternFeasibilityRequestV1) -> LanternFeasibi
     if shared_conflicts:
         overall_next.insert(
             0,
-            "Resolve conflicting shared power/U138 facts across alternative routes before comparing controls.",
+            "Resolve conflicting shared facts across alternative routes before comparing controls.",
         )
     # keep deterministic
     return LanternFeasibilityReportV1(
@@ -700,59 +920,10 @@ def evaluate_feasibility(request: LanternFeasibilityRequestV1) -> LanternFeasibi
     )
 
 
-def _route_permitted(control_policy: ControlPolicy, route: RouteResultV1) -> bool:
+def _route_permitted_local(control_policy: ControlPolicy, route: RouteResultV1) -> bool:
     if control_policy == "TOUCH_MANDATORY":
         return route.control == "touch"
-    return True  # EITHER_CONTROL permits touch or boot
-
-
-def _overall(
-    control_policy: ControlPolicy, routes: list[RouteResultV1]
-) -> tuple[OverallVerdict, list[str]]:
-    if not routes:
-        return "MISSING_EVIDENCE", ["No routes evaluated."]
-    permitted = [r for r in routes if _route_permitted(control_policy, r)]
-    if not permitted:
-        return "CONTRADICTED", ["No route is permitted by the control policy."]
-    supported = [r for r in permitted if r.route_verdict == "SUPPORTED_FOR_DECLARED_SCOPE"]
-    contradicted = [r for r in permitted if r.route_verdict == "CONTRADICTED"]
-    unresolved = [r for r in permitted if r.route_verdict == "MISSING_EVIDENCE"]
-    if supported:
-        # narrow conditional result
-        reasons = [
-            f"Control policy {control_policy}: supported route(s) {[r.route_id for r in supported]} satisfy declared scope; "
-            "result is narrow/conditional (physical_acceptance NOT_ESTABLISHED, live_procurement_qualified False)."
-        ]
-        if unresolved:
-            reasons.append(
-                f"Unresolved permitted route(s) remain: {[r.route_id for r in unresolved]}."
-            )
-        if contradicted:
-            reasons.append(
-                f"Contradicted permitted route(s): {[r.route_id for r in contradicted]}."
-            )
-        # also note non-permitted routes evaluated
-        non_permitted = [r for r in routes if not _route_permitted(control_policy, r)]
-        if non_permitted:
-            reasons.append(
-                f"Non-permitted route(s) (not satisfying policy) present: {[r.route_id for r in non_permitted]}."
-            )
-        return "SUPPORTED_FOR_DECLARED_SCOPE", reasons
-    if contradicted and not unresolved:
-        return "CONTRADICTED", [
-            f"Control policy {control_policy}: every permitted route is contradicted: {[r.route_id for r in contradicted]}."
-        ]
-    # none supported and some unresolved
-    reasons = [
-        f"Control policy {control_policy}: no permitted route is supported for declared scope."
-    ]
-    if unresolved:
-        reasons.append(
-            f"Unresolved permitted route(s) withhold support: {[r.route_id for r in unresolved]}."
-        )
-    if contradicted:
-        reasons.append(f"Contradicted permitted route(s): {[r.route_id for r in contradicted]}.")
-    return "MISSING_EVIDENCE", reasons
+    return True
 
 
 def load_request(path: Path) -> LanternFeasibilityRequestV1:
@@ -777,41 +948,43 @@ def render_text(report: LanternFeasibilityReportV1) -> str:
     ]
     for line in report.inventory_batch:
         lines.append(
-            f"- {line.requirement_id}: allocated={line.allocated_unit_ids} "
-            f"uncovered={line.uncovered_qty} not_attempted={line.not_attempted_reason}"
+            f"- {_safe_line(line.requirement_id)}: allocated={line.allocated_unit_ids} "
+            f"uncovered={line.uncovered_qty} not_attempted={_safe_line(str(line.not_attempted_reason))}"
         )
     for route in report.routes:
         lines.extend(
             [
                 "",
-                f"[ROUTE {route.route_id}] control={route.control} candidate={route.candidate_id} verdict={route.route_verdict}",
-                f"  part: {route.part.manufacturer} {route.part.mpn} model={route.model} maker={route.maker}",
-                f"  revision token: {route.revision_token} (evidence {route.revision_evidence_id})",
+                f"[ROUTE {_safe_line(route.route_id)}] control={_safe_line(route.control)} candidate={_safe_line(route.candidate_id)} verdict={_safe_line(route.route_verdict)}",
+                f"  part: {_safe_line(route.part.manufacturer)} {_safe_line(route.part.mpn)} model={_safe_line(route.model)} maker={_safe_line(route.maker)}",
+                f"  revision token: {_safe_line(str(route.revision_token))} (evidence {_safe_line(route.revision_evidence_id)})",
                 f"  allocated units: {route.allocated_unit_ids}",
-                f"  inventory: {route.inventory_disposition}",
-                f"  role suitable: {route.role_suitable_for_route} ({route.role_reason})",
-                f"  sourcing: {route.sourcing_disposition}",
-                f"  preflight: {route.preflight_verdict} / software={route.preflight_software_qualification}",
-                f"  preflight codes: {', '.join(route.preflight_finding_codes)}",
-                f"  software evidence: {route.software_evidence}",
+                f"  inventory: {_safe_line(route.inventory_disposition)}",
+                f"  role suitable: {route.role_suitable_for_route} ({_safe_line(route.role_reason)})",
+                f"  sourcing: {_safe_line(route.sourcing_disposition)}",
+                f"  preflight: {_safe_line(route.preflight_verdict)} / software={_safe_line(route.preflight_software_qualification)}",
+                f"  preflight codes: {', '.join(_safe_line(c) for c in route.preflight_finding_codes)}",
+                f"  software evidence: {_safe_line(route.software_evidence)}",
             ]
         )
         for check in route.access_checks:
-            lines.append(f"  access[{check.subject}] {check.status}: {check.reason}")
+            lines.append(
+                f"  access[{_safe_line(check.subject)}] {_safe_line(check.status)}: {_safe_line(check.reason)}"
+            )
         lines.append("  remaining physical verification:")
         for item in route.remaining_physical_verification:
-            lines.append(f"    - {item}")
+            lines.append(f"    - {_safe_line(item)}")
         lines.append("  reasons:")
         for reason in route.reasons:
-            lines.append(f"    - {reason}")
+            lines.append(f"    - {_safe_line(reason)}")
     if report.overall_reasons:
         lines.extend(["", "Overall reasons:"])
         for reason in report.overall_reasons:
-            lines.append(f"- {reason}")
+            lines.append(f"- {_safe_line(reason)}")
     if report.next_steps:
         lines.extend(["", "Next steps:"])
         for step in report.next_steps:
-            lines.append(f"- {step}")
+            lines.append(f"- {_safe_line(step)}")
     return "\n".join(lines) + "\n"
 
 
