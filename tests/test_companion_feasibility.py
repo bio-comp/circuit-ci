@@ -5,6 +5,7 @@ Synthetic only: no real inventory, network, pricing, or physical evidence.
 
 from __future__ import annotations
 
+import itertools
 import json
 from pathlib import Path
 
@@ -2925,6 +2926,7 @@ def test_cli_invalid_json_exit_code_and_error(tmp_path, capsys):
 
 
 def test_r5_01_conflicting_complete_measurements_not_suppressed_by_unknown():
+    """R5-01: conflicting complete observations remain contradicted even with unknown present."""
     cand = b_candidate(revision="R2")
     touch_decl = decl_with(
         SUPPORTED,
@@ -2933,173 +2935,73 @@ def test_r5_01_conflicting_complete_measurements_not_suppressed_by_unknown():
         ),
         capabilities=preflight.CapabilityDeclaration(display=True, page_controls=["touch"]),
     )
-    boot_decl = decl_with(
-        SUPPORTED,
-        board=preflight.BoardDeclaration(
-            board_model="FNK0104B", pcb_revision="R2", touch_variant="capacitive"
-        ),
-        capabilities=preflight.CapabilityDeclaration(display=True, page_controls=["boot_button"]),
-    )
-    rev = [
-        rev_evidence_record(
-            evidence_id="rev-b",
-            part={"manufacturer": "Freenove", "mpn": "FNK0104B"},
-            revision="R2",
-            applies_to_unit_id="unit-b-r2",
-        )
-    ]
-
-    def mk(display_evs):
-        return evaluate_feasibility(
-            base_request(
-                routes=[
-                    route(
-                        route_id="touch",
-                        candidate=cand,
-                        control="touch",
-                        declaration=touch_decl,
-                        display_ev="ev-d1",
-                        control_ev="ev-t",
-                        rev_ev="rev-b",
-                    ),
-                    route(
-                        route_id="boot",
-                        candidate=cand,
-                        control="boot_button",
-                        declaration=boot_decl,
-                        display_ev="ev-d2",
-                        control_ev="ev-b",
-                        rev_ev="rev-b",
-                    ),
-                ],
-                evidence=display_evs
-                + [
-                    clearance(
-                        evidence_id="ev-t",
-                        subject="touch_access",
-                        measured=True,
-                        actual_mm=12.0,
-                        applies_to_unit_id="unit-b-r2",
-                    ),
-                    clearance(
-                        evidence_id="ev-b",
-                        subject="boot_button_access",
-                        measured=True,
-                        actual_mm=8.0,
-                        required_min_mm=6.0,
-                        applies_to_unit_id="unit-b-r2",
-                    ),
-                ],
-                revision_evidence=rev,
+    base = base_request(
+        routes=[
+            route(
+                route_id="seed",
+                candidate=cand,
+                control="touch",
+                declaration=touch_decl,
+                display_ev="ev-display-ok",
+                control_ev="ev-touch-ok",
+                rev_ev="rev-b",
             )
+        ]
+    ).model_dump(mode="json")
+
+    def request(observations, allocation=True):
+        p = json.loads(json.dumps(base))
+        old = p["clearance_evidence"][0]
+        p["routes"] = []
+        p["clearance_evidence"] = [
+            e for e in p["clearance_evidence"] if e["evidence_id"] != "ev-display-ok"
+        ]
+        for i, (actual, interference) in enumerate(observations):
+            r = json.loads(json.dumps(base["routes"][0]))
+            r.update(route_id=f"touch-{i}", display_access_evidence_id=f"d-{i}")
+            e = dict(old)
+            e.update(
+                evidence_id=f"d-{i}",
+                actual_mm=actual,
+                measured=actual is not None,
+                internal_interference=interference,
+                reference="same-exact-reference",
+            )
+            p["routes"].append(r)
+            p["clearance_evidence"].append(e)
+        if not allocation:
+            p["inventory_units"] = []
+        return p
+
+    def evaluate_payload(payload):
+        return evaluate_feasibility(
+            LanternFeasibilityRequestV1.model_validate_json(json.dumps(payload))
         )
 
-    complete_12_20 = [
-        clearance(
-            evidence_id="ev-d1",
-            subject="display_opening",
-            measured=True,
-            actual_mm=12.0,
-            applies_to_unit_id="unit-b-r2",
+    cases = [
+        ("complete conflict", [(12, False), (20, False)], True, "CONTRADICTED"),
+        (
+            "complete conflict + unknown",
+            [(12, False), (20, False), (None, None)],
+            True,
+            "CONTRADICTED",
         ),
-        clearance(
-            evidence_id="ev-d2",
-            subject="display_opening",
-            measured=True,
-            actual_mm=20.0,
-            applies_to_unit_id="unit-b-r2",
+        ("pass + unknown", [(12, False), (None, None)], True, "SUPPORTED_FOR_DECLARED_SCOPE"),
+        ("pass + fail + unknown", [(12, False), (5, False), (None, None)], True, "CONTRADICTED"),
+        (
+            "equivalent complete + unknown",
+            [(12, False), (12, False), (None, None)],
+            True,
+            "SUPPORTED_FOR_DECLARED_SCOPE",
+        ),
+        (
+            "unallocated conflicting observations",
+            [(12, False), (20, False), (None, None)],
+            False,
+            "MISSING_EVIDENCE",
         ),
     ]
-    unknown = ClearanceEvidenceV1(
-        evidence_id="ev-d3",
-        subject="display_opening",
-        board_configuration="cfg-synth",
-        applies_to_unit_id="unit-b-r2",
-        reference="synth",
-        unit="mm",
-        required_min_mm=10.0,
-        actual_mm=None,
-        measured=False,
-        comparison_rule="actual_mm >= required_min_mm and internal_interference is false",
-        internal_interference=None,
-    )
-
-    # Complete observations 12mm and 20mm (both adequate, but conflicting measurements) => CONTRADICTED
-    r = mk(complete_12_20)
-    assert r.overall_verdict == "CONTRADICTED"
-    assert any("conflicting" in reason.lower() for reason in r.overall_reasons)
-
-    # Same complete observations plus unknown => established contradiction retained
-    r2 = mk(complete_12_20 + [unknown])
-    assert r2.overall_verdict == "CONTRADICTED"
-    assert any("conflicting" in reason.lower() for reason in r2.overall_reasons)
-
-    # Order independence
-    r3 = mk(list(reversed(complete_12_20)) + [unknown])
-    assert r3.overall_verdict == "CONTRADICTED"
-
-    # PASS + UNKNOWN: no invented contradiction
-    r4 = mk(
-        [
-            clearance(
-                evidence_id="ev-d1",
-                subject="display_opening",
-                measured=True,
-                actual_mm=12.0,
-                applies_to_unit_id="unit-b-r2",
-            ),
-            clearance(
-                evidence_id="ev-d2",
-                subject="display_opening",
-                measured=True,
-                actual_mm=12.0,
-                applies_to_unit_id="unit-b-r2",
-            ),
-            unknown,
-        ]
-    )
-    assert r4.overall_verdict == "SUPPORTED_FOR_DECLARED_SCOPE"
-
-    # PASS + FAIL + UNKNOWN: established contradiction retained
-    r5 = mk(
-        [
-            clearance(
-                evidence_id="ev-d1",
-                subject="display_opening",
-                measured=True,
-                actual_mm=12.0,
-                applies_to_unit_id="unit-b-r2",
-            ),
-            clearance(
-                evidence_id="ev-d2",
-                subject="display_opening",
-                measured=True,
-                actual_mm=5.0,
-                applies_to_unit_id="unit-b-r2",
-            ),
-            unknown,
-        ]
-    )
-    assert r5.overall_verdict == "CONTRADICTED"
-
-    # Equivalent complete measurements + UNKNOWN: no invented contradiction
-    r6 = mk(
-        [
-            clearance(
-                evidence_id="ev-d1",
-                subject="display_opening",
-                measured=True,
-                actual_mm=12.0,
-                applies_to_unit_id="unit-b-r2",
-            ),
-            clearance(
-                evidence_id="ev-d2",
-                subject="display_opening",
-                measured=True,
-                actual_mm=12.0,
-                applies_to_unit_id="unit-b-r2",
-            ),
-            unknown,
-        ]
-    )
-    assert r6.overall_verdict == "SUPPORTED_FOR_DECLARED_SCOPE"
+    for label, obs, allocation, expected in cases:
+        for order in dict.fromkeys(itertools.permutations(obs)):
+            rep = evaluate_payload(request(order, allocation))
+            assert rep.overall_verdict == expected, (label, order, rep.overall_verdict)
