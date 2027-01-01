@@ -107,7 +107,14 @@ class CandidateBoardV1(StrictStateModel):
             )
         # Manufacturer reference binds part key to board model and touch variant.
         reference = MANUFACTURER_BOARD_REFERENCE.get((self.maker, self.part.mpn))
-        if reference is not None:
+        if reference is None:
+            # Unmapped identity: fail closed. Cannot establish board/capability from reference.
+            if self.board_model is not None or self.touch_variant in ("capacitive", "none"):
+                raise ValueError(
+                    f"part {self.maker}/{self.part.mpn} is not in the manufacturer reference; "
+                    "cannot establish declared board model/capability"
+                )
+        else:
             expected_model, expected_touch = reference
             if self.board_model is not None and self.board_model != expected_model:
                 raise ValueError(
@@ -468,8 +475,21 @@ def _role_suitability(
             None,
             "Revision token missing; cannot bind candidate/route to an exact unit revision.",
         )
+    reference = MANUFACTURER_BOARD_REFERENCE.get((candidate.maker, candidate.part.mpn))
+    if reference is None:
+        return (
+            None,
+            f"Manufacturer reference does not map {candidate.maker}/{candidate.part.mpn}; "
+            "cannot establish exact board identity or capability (fail closed).",
+        )
+    expected_model, expected_touch = reference
     if candidate.board_model is None:
         return None, "Board identity missing; cannot confirm role suitability."
+    if candidate.board_model != expected_model or candidate.touch_variant != expected_touch:
+        return (
+            False,
+            f"Candidate identity ({candidate.board_model}/{candidate.touch_variant}) conflicts with manufacturer reference for {candidate.part.mpn} ({expected_model}/{expected_touch}).",
+        )
     if not allocated:
         return None, "No eligible allocated unit; role suitability cannot be confirmed."
     problems: list[str] = []
@@ -520,8 +540,7 @@ def _role_suitability(
     if route.control == "touch":
         if candidate.touch_variant == "none":
             return False, "Candidate has no touch variant; touch route is technically unsuitable."
-        if candidate.touch_variant == "unknown":
-            return None, "Touch variant unverified; role suitability unknown for touch route."
+        # For mapped parts, touch_variant is "capacitive" here (reference enforces it).
         if candidate.board_model == "FNK0104A":
             return False, "FNK0104A is non-touch; touch route is technically unsuitable."
         return (
@@ -588,34 +607,55 @@ def _route_verdict(
     return "SUPPORTED_FOR_DECLARED_SCOPE", reasons
 
 
-def _shared_display_conflict(
+def _evidence_outcome(ev: ClearanceEvidenceV1) -> str:
+    # Distinguish: established failure, affirmatively adequate, or unknown/incomplete.
+    if ev.internal_interference is True:
+        return "FAIL"
+    if not ev.measured or ev.actual_mm is None:
+        return "UNKNOWN"
+    if ev.actual_mm < ev.required_min_mm:
+        return "FAIL"
+    if ev.internal_interference is None:
+        return "UNKNOWN"
+    return "PASS"
+
+
+def _shared_observation_conflict(
     routes: list[RouteSpecV1], clearance_by_id: dict[str, ClearanceEvidenceV1]
 ) -> str | None:
-    # Shared mandatory display-opening evidence must be coherent across routes for the
-    # same board configuration and allocated unit. Distinct subjects/configurations are
-    # never merged.
-    groups: dict[tuple[str, str], list[ClearanceEvidenceV1]] = {}
+    # Reconcile applicable observations for the same (config, unit, subject, reference).
+    # Unknown/absent is not contradictory by itself; affirmatively conflicting complete
+    # observations are contradictory (R4-02/R4-03).
+    groups: dict[tuple[str, str, str, str], list[ClearanceEvidenceV1]] = {}
     seen_ids: set[ExactIdentifier] = set()
     for route in routes:
-        ev = clearance_by_id[route.display_access_evidence_id]
-        if ev.subject != "display_opening" or ev.evidence_id in seen_ids:
-            continue
-        seen_ids.add(ev.evidence_id)
-        groups.setdefault((ev.board_configuration, ev.applies_to_unit_id), []).append(ev)
-    for (configuration, unit_id), evs in groups.items():
-        adequate = [
-            e
-            for e in evs
-            if e.measured
-            and e.actual_mm is not None
-            and e.actual_mm >= e.required_min_mm
-            and e.internal_interference is False
-        ]
-        not_adequate = [e for e in evs if e not in adequate]
-        if adequate and not_adequate:
+        for ev_id in (route.display_access_evidence_id, route.control_access_evidence_id):
+            ev = clearance_by_id[ev_id]
+            if ev.evidence_id in seen_ids:
+                continue
+            seen_ids.add(ev.evidence_id)
+            key = (ev.board_configuration, ev.applies_to_unit_id, ev.subject, ev.reference)
+            groups.setdefault(key, []).append(ev)
+    for (configuration, unit_id, subject, reference), evs in groups.items():
+        outcomes = {_evidence_outcome(e) for e in evs}
+        if "PASS" in outcomes and "FAIL" in outcomes:
+            label = subject.replace("_", "-")
             return (
-                f"shared display-opening evidence conflicts for configuration "
-                f"{configuration} and unit {unit_id}"
+                f"conflicting applicable {subject} observations for configuration "
+                f"{configuration}, unit {unit_id}, reference {reference} "
+                f"(shared {label} evidence conflicts)"
+            )
+        # conflicting complete measurements (different measured values) with no unknowns
+        measured_vals = {
+            e.actual_mm
+            for e in evs
+            if e.measured and e.actual_mm is not None and e.internal_interference is False
+        }
+        if len(measured_vals) > 1 and "UNKNOWN" not in outcomes:
+            # same reference but different adequate/actual values - treat as conflicting observation
+            return (
+                f"conflicting applicable {subject} observations for configuration "
+                f"{configuration}, unit {unit_id}, reference {reference}"
             )
     return None
 
@@ -734,10 +774,10 @@ def evaluate_feasibility(request: LanternFeasibilityRequestV1) -> LanternFeasibi
                 shared_conflicts.append("power facts differ across routes")
             if d.u138.model_dump() != first.u138.model_dump():
                 shared_conflicts.append("u138 power/UART facts differ across routes")
-    # Shared mandatory display-opening evidence must be coherent across routes.
-    display_conflict = _shared_display_conflict(req.routes, clearance_by_id)
-    if display_conflict is not None:
-        shared_conflicts.append(display_conflict)
+    # Shared/applicable observations must be evidence-consistent (R4-02/R4-03).
+    observation_conflict = _shared_observation_conflict(req.routes, clearance_by_id)
+    if observation_conflict is not None:
+        shared_conflicts.append(observation_conflict)
     shared_conflicts = list(dict.fromkeys(shared_conflicts))
 
     route_results: list[RouteResultV1] = []
@@ -749,14 +789,9 @@ def evaluate_feasibility(request: LanternFeasibilityRequestV1) -> LanternFeasibi
         control_subject: Literal["touch_access", "boot_button_access"] = (
             "boot_button_access" if route.control == "boot_button" else "touch_access"
         )
-        access = [
-            _access_check(display_ev, "display_opening"),
-            _access_check(control_ev, control_subject),
-        ]
-        # Evidence must be bound to the allocated unit and coherent configuration.
-        # A binding failure records one FAIL disposition for the subject; it never coexists
-        # with a passing access check for the same subject.
-        checks_to_bind: list[
+        # Applicability first: do not qualify geometry before subject/unit/config and allocation apply.
+        access: list[AccessCheckV1] = []
+        bindings: list[
             tuple[
                 ClearanceEvidenceV1,
                 Literal["display_opening", "boot_button_access", "touch_access"],
@@ -765,26 +800,53 @@ def evaluate_feasibility(request: LanternFeasibilityRequestV1) -> LanternFeasibi
             (display_ev, "display_opening"),
             (control_ev, control_subject),
         ]
-        for ev, subj in checks_to_bind:
+        for ev, subj in bindings:
+            raw = (
+                f"raw observation: measured={ev.measured}, actual_mm={ev.actual_mm}, "
+                f"interference={ev.internal_interference}, ref={ev.reference}"
+            )
             if ev.subject != subj or ev.board_configuration != route.board_configuration:
-                _set_access_failure(
-                    access,
-                    subj,
-                    ev.evidence_id,
-                    f"{subj} evidence binding mismatch (subject/configuration).",
-                    "Provide evidence bound to the correct subject and board/enclosure configuration.",
+                access.append(
+                    AccessCheckV1(
+                        evidence_id=ev.evidence_id,
+                        subject=subj,
+                        status="UNKNOWN",
+                        reason=(
+                            f"{subj} evidence is inapplicable to the evaluated alternative "
+                            f"(subject/config mismatch); {raw}."
+                        ),
+                        next_step="Provide evidence bound to the correct subject and board/enclosure configuration.",
+                    )
                 )
-            if inventory_covered and ev.applies_to_unit_id not in display_alloc_ids:
-                _set_access_failure(
-                    access,
-                    subj,
-                    ev.evidence_id,
-                    f"{subj} evidence is not bound to allocated unit(s) {display_alloc_ids} (stale or unrelated unit evidence).",
-                    "Rebind evidence to the actual allocated physical unit or remeasure that unit.",
-                )
+                continue
             if not inventory_covered:
-                # No allocated unit to bind to; evidence cannot establish a positive.
-                pass
+                access.append(
+                    AccessCheckV1(
+                        evidence_id=ev.evidence_id,
+                        subject=subj,
+                        status="UNKNOWN",
+                        reason=(
+                            f"No allocated unit; {subj} measurement is not qualified for this route; {raw}."
+                        ),
+                        next_step="Allocate an eligible unit before qualifying access measurements.",
+                    )
+                )
+                continue
+            if ev.applies_to_unit_id not in display_alloc_ids:
+                access.append(
+                    AccessCheckV1(
+                        evidence_id=ev.evidence_id,
+                        subject=subj,
+                        status="FAIL",
+                        reason=(
+                            f"{subj} evidence is bound to unit {ev.applies_to_unit_id}, not bound to allocated unit(s) "
+                            f"{display_alloc_ids}; stale/wrong-unit measurement is not applicable; {raw}."
+                        ),
+                        next_step="Rebind evidence to the actual allocated physical unit or remeasure that unit.",
+                    )
+                )
+                continue
+            access.append(_access_check(ev, subj))
         preflight_report = evaluate(route.declaration)
         role_ok, role_reason = _role_suitability(
             route, candidate, display_alloc_units, req.requirement, req.revision_evidence
@@ -932,7 +994,18 @@ def load_request(path: Path) -> LanternFeasibilityRequestV1:
 
 def _safe_line(value: object) -> str:
     # Prevent report-statement injection in human-readable output.
-    return " ".join(str(value).replace("\r", " ").replace("\n", " ").replace("\t", " ").split())
+    out: list[str] = []
+    for char in str(value):
+        code = ord(char)
+        if char in {"\n", "\r", "\t"} or code < 0x20 or code == 0x7F or 0x80 <= code <= 0x9F:
+            out.append(" ")
+        elif code in (0x2028, 0x2029):
+            out.append(" ")
+        elif char == "\x1b":
+            out.append(" ")
+        else:
+            out.append(char)
+    return " ".join("".join(out).split())
 
 
 def render_text(report: LanternFeasibilityReportV1) -> str:
