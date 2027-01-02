@@ -163,7 +163,7 @@ install` **alone is insufficient**: the full pre-push gate fails closed if
 the ref-set guard is missing. The guard accepts only a clean current-HEAD
 single branch push; tags, deletions, additional refs and non-HEAD sources
 are rejected, not silently skipped. For outgoing commits that require checking, prek then runs the full local
-Ruff/mypy/pytest/coverage/documentation/packaging gate. Prek can skip that full stage when
+Ruff/mypy/pytest/coverage/documentation/packaging gate (strict mypy targets Python 3.14). Prek can skip that full stage when
 Git recognizes all commits as already present on the remote; the legacy guard
 still independently validates the complete ref set and clean worktree.
 Hooks can be bypassed and are not a security boundary; GitHub CI independently

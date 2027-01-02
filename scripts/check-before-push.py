@@ -26,10 +26,13 @@ COMMANDS: tuple[tuple[str, ...], ...] = (
         "run",
         "--locked",
         "mypy",
+        "--explicit-package-bases",
         "circuit_ci",
         "scripts/check-docs-output.py",
         "examples/build_cases/replay.py",
         "examples/build_cases/companion/preflight.py",
+        "examples/build_cases/companion/feasibility.py",
+        "examples/build_cases/companion/feasibility_example.py",
     ),
     (
         "uv",
@@ -108,6 +111,9 @@ def check_clean_head() -> str:
 def full_gate() -> None:
     before = check_clean_head()
     print(f"Qualifying clean HEAD {before}", flush=True)
+    uv_version = subprocess.check_output(("uv", "--version"), cwd=ROOT, text=True).strip()
+    print(f"uv: {uv_version}", flush=True)
+    print(f"Python: {sys.version}", flush=True)
     for command in COMMANDS:
         print("+", " ".join(command), flush=True)
         subprocess.run(command, cwd=ROOT, check=True)
