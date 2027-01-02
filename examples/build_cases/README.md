@@ -11,6 +11,7 @@ power, indication accuracy and enclosure behavior still need bench verification.
 | `check-hosts.sh` | Synthetic C++17 production USB/UART, SPD transaction/GPIO, CRC and decoder tests |
 | `replay.py` | Reproduce the legacy Circuit-CI reporter's treatment of 19 declared evidence gaps |
 | `companion/preflight.py` | Declared-evidence preflight for the standalone USB/Wi-Fi edition (Issue #23) |
+| `companion/feasibility.py` | Declared-scope feasibility check: one display demand, alternative control routes, existing allocator/preflight composition (Issues #5/#23) |
 
 ## Test the examples
 
@@ -82,6 +83,35 @@ syntactic completeness only; they do not prove that a commit or artifact
 exists, that the artifact came from that commit, or that firmware was installed.
 Fixtures are synthetic. This example-local evaluator is not a new Circuit-CI
 state schema or feasibility engine; generalization belongs to Issues #3 and #5.
+
+## Check declared-scope feasibility (Issue #5 / #23)
+
+`companion/feasibility.py` is an example-local typed evaluator for one sanitized
+LAN Lantern question: can the same declared display unit support a visible
+display and a usable local page-change control in the proposed enclosure, in
+standalone USB/Wi-Fi mode? It compares mutually exclusive control routes
+(touch or a short BOOT-button press after startup) for one display demand and
+one inventory batch.
+
+The evaluator composes existing contracts: it invokes `preflight.evaluate(...)`
+for each route's declaration, and `resolve_inventory_gaps(...)` with
+`execution_mode="OFFLINE"`, no client, and no intents for the display batch. It
+binds candidate/route/revision tokens, allocated unit IDs, and typed enclosure
+access evidence (subject + board configuration + physical unit). Shared
+power/U138/edition facts must be coherent across alternatives. It does not
+invent supplier offers, stock, wiring, energization, live procurement
+qualification, or physical acceptance.
+
+```bash
+uv run --locked python examples/build_cases/companion/feasibility_example.py
+uv run --locked python examples/build_cases/companion/feasibility.py request.json --json
+```
+
+Outputs report per-route technical support, inventory/role suitability, sourcing
+disposition, access checks, software evidence, and remaining physical
+verification. The overall result is narrow and conditional:
+`physical_acceptance` is always `NOT_ESTABLISHED` and
+`live_procurement_qualified` is always `False`.
 
 Reporter process exit semantics:
 
