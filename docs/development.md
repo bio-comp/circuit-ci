@@ -79,8 +79,11 @@ separately from the build.
 
 When qualifying multiple interpreter lanes locally, do not let concurrent uv
 processes replace the same `.venv`. Use a separate `UV_PROJECT_ENVIRONMENT` per
-lane (or isolated checkouts) and run lanes serially or with isolated
-environments. For each lane:
+lane. Within one checkout, full qualification lanes must run serially, even when
+using different `UV_PROJECT_ENVIRONMENT` values, because the managed quality
+gate also creates checkout-local artifacts. Concurrent qualification requires
+separate isolated checkouts or equivalent complete generated-artifact isolation.
+For each lane:
 
 ```bash
 export UV_PYTHON=3.14.10   # or 3.11.13 / 3.13.12
