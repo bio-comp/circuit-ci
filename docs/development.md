@@ -8,15 +8,16 @@ engineering statuses exit 3. The default reporter retains exit 0 on successful
 reporting. Keep independent output validation and per-run fresh report paths;
 see [CLI exit mapping](02_cli.md#process-exit-modes).
 
-From the repository root, use uv with the checked-in lockfile. Python 3.11
-and 3.13 are the CI compatibility matrix; local development defaults to 3.13.
+From the repository root, use uv 0.14.0 with the checked-in lockfile. Python
+3.11, 3.13, and 3.14 are the CI compatibility matrix; local development defaults
+to Python 3.14 (`.python-version`).
 
 ```bash
 uv lock --check
 uv sync --locked
 uv run --locked ruff check .
 uv run --locked ruff format --check .
-uv run --locked mypy circuit_ci scripts/check-docs-output.py examples/build_cases/replay.py examples/build_cases/companion/preflight.py
+uv run --locked mypy --explicit-package-bases circuit_ci scripts/check-docs-output.py examples/build_cases/replay.py examples/build_cases/companion/preflight.py examples/build_cases/companion/feasibility.py examples/build_cases/companion/feasibility_example.py
 uv run --locked pytest --randomly-seed=42 --cov=circuit_ci --cov-branch --cov-report=term-missing
 bash examples/build_cases/check-hosts.sh
 uv run --locked python examples/build_cases/replay.py
@@ -73,6 +74,29 @@ The independent PR check `documentation` builds the site without deployment
 permissions. Main-only Pages publication uses the `github-pages` deployment
 environment. Publication and required-check registration must be verified
 separately from the build.
+
+## Local matrix qualification
+
+When qualifying multiple interpreter lanes locally, do not let concurrent uv
+processes replace the same `.venv`. Use a separate `UV_PROJECT_ENVIRONMENT` per
+lane. Within one checkout, full qualification lanes must run serially, even when
+using different `UV_PROJECT_ENVIRONMENT` values, because the managed quality
+gate also creates checkout-local artifacts. Concurrent qualification requires
+separate isolated checkouts or equivalent complete generated-artifact isolation.
+For each lane:
+
+```bash
+export UV_PYTHON=3.14.10   # or 3.11.13 / 3.13.12
+export UV_PROJECT_ENVIRONMENT=.venv-$UV_PYTHON
+uv --version
+uv sync --locked --python "$UV_PYTHON"
+uv run --locked python scripts/assert-python-version.py "${UV_PYTHON%.*}"
+uv run --locked python scripts/check-before-push.py
+```
+
+Record the effective uv version, interpreter, exact commit/tree, and lane
+receipts. Preserve failed-run receipts; do not treat overlapping-environment
+failures as flakes.
 
 ## Review contract
 

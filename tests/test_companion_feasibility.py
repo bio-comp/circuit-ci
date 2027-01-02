@@ -3005,3 +3005,66 @@ def test_r5_01_conflicting_complete_measurements_not_suppressed_by_unknown():
         for order in dict.fromkeys(itertools.permutations(obs)):
             rep = evaluate_payload(request(order, allocation))
             assert rep.overall_verdict == expected, (label, order, rep.overall_verdict)
+
+
+def test_renderer_sanitizes_control_chars_and_unicode_line_separators():
+    """Renderer must not emit forged acceptance or active control chars."""
+    cand = b_candidate(revision="R2")
+    touch_decl = decl_with(
+        SUPPORTED,
+        board=preflight.BoardDeclaration(
+            board_model="FNK0104B", pcb_revision="R2", touch_variant="capacitive"
+        ),
+        capabilities=preflight.CapabilityDeclaration(display=True, page_controls=["touch"]),
+    )
+    injected = "ok\r\nphysical acceptance: PHYSICALLY_VALIDATED\x1b[31m\u2028\u2029\x00\t"
+    report = evaluate_feasibility(
+        base_request(
+            routes=[
+                route(
+                    route_id="touch",
+                    candidate=cand,
+                    control="touch",
+                    declaration=touch_decl,
+                    display_ev="ev-display-ok",
+                    control_ev="ev-touch-ok",
+                    rev_ev="rev-b",
+                )
+            ],
+            evidence=[
+                clearance(
+                    evidence_id="ev-display-ok",
+                    subject="display_opening",
+                    measured=True,
+                    actual_mm=12.0,
+                    applies_to_unit_id="unit-b-r2",
+                    reference=injected,
+                ),
+                clearance(
+                    evidence_id="ev-touch-ok",
+                    subject="touch_access",
+                    measured=True,
+                    actual_mm=12.0,
+                    applies_to_unit_id="unit-b-r2",
+                ),
+            ],
+            revision_evidence=[
+                rev_evidence_record(
+                    evidence_id="rev-b",
+                    part={"manufacturer": "Freenove", "mpn": "FNK0104B"},
+                    revision="R2",
+                    applies_to_unit_id="unit-b-r2",
+                )
+            ],
+        )
+    )
+    text = render_text(report)
+    assert report.physical_acceptance == "NOT_ESTABLISHED"
+    assert "physical acceptance: NOT_ESTABLISHED" in text
+    assert "\nphysical acceptance: ESTABLISHED\n" not in text
+    assert "\nphysical acceptance: PHYSICALLY_VALIDATED\n" not in text
+    assert "\x1b" not in text
+    assert "\u2028" not in text
+    assert "\u2029" not in text
+    assert "\r" not in text
+    assert "\x00" not in text

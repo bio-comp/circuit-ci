@@ -18,20 +18,23 @@ jobs:
       contents: read
       pages: read
     env:
-      UV_PYTHON: "3.13"
+      UV_PYTHON: "3.14"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@v7
         with:
+          version: "0.14.0"
           enable-cache: false
+      - name: Verify uv version
+        run: uv --version
       - name: Install Python
-        run: uv python install 3.13
+        run: uv python install 3.14
       - name: Resolve locked environment
-        run: uv sync --locked --python 3.13
+        run: uv sync --locked --python 3.14
       - name: Assert effective Python interpreter
-        run: uv run --locked python scripts/assert-python-version.py 3.13
+        run: uv run --locked python scripts/assert-python-version.py 3.14
       - name: Verify lock freshness
         run: uv lock --check
       - name: Configure Pages

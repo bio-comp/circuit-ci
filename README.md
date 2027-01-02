@@ -121,9 +121,10 @@ The original `staging` and `telemetry` files are placeholders.
 
 ## Reproducible development
 
-Use [uv](https://docs.astral.sh/uv/); Poetry and pip-based project
-workflows are not used. The supported distribution declares Python `>=3.11`;
-local development is pinned to Python `3.13` in `.python-version`.
+Use [uv](https://docs.astral.sh/uv/) 0.14.0; Poetry and pip-based project
+workflows are not used. The supported runtime compatibility floor remains
+Python `>=3.11`; local development defaults to Python `3.14` (`.python-version`).
+CI verifies the Python 3.11, 3.13, and 3.14 lanes.
 
 ```bash
 uv sync --locked
@@ -133,7 +134,7 @@ uv run --locked cci docs/example_state_psu.yaml --pack psu
 uv run --locked cci docs/example_state_v2_psu.yaml --pack psu --plan docs/example_plan_v1_psu.yaml
 uv run --locked ruff check .
 uv run --locked ruff format --check .
-uv run --locked mypy circuit_ci scripts/check-docs-output.py examples/build_cases/replay.py examples/build_cases/companion/preflight.py
+uv run --locked mypy --explicit-package-bases circuit_ci scripts/check-docs-output.py examples/build_cases/replay.py examples/build_cases/companion/preflight.py examples/build_cases/companion/feasibility.py examples/build_cases/companion/feasibility_example.py
 uv run --locked pytest --randomly-seed=42
 uv run --locked pytest --randomly-seed=42 --cov=circuit_ci --cov-branch --cov-report=term-missing
 bash examples/build_cases/check-hosts.sh
@@ -143,9 +144,9 @@ uv run --locked python scripts/check-docs-output.py
 uv build
 ```
 
-`uv.lock` is committed. The branch-coverage gate is 85%, set below the
-measured 87.93% on Python 3.11 and 3.13 with the new CLI/metadata tests.
-The inherited two-test baseline covered 74%; do not lower the gate to conceal failures.
+`uv.lock` is committed. The branch-coverage gate is 85% and is enforced in CI
+across Python 3.11, 3.13, and 3.14. The inherited two-test baseline covered 74%;
+do not lower the gate to conceal failures.
 
 For fast pre-commit and full pre-push checks in a **standalone clone with its
 own Git hook directory**, run:
@@ -163,7 +164,7 @@ install` **alone is insufficient**: the full pre-push gate fails closed if
 the ref-set guard is missing. The guard accepts only a clean current-HEAD
 single branch push; tags, deletions, additional refs and non-HEAD sources
 are rejected, not silently skipped. For outgoing commits that require checking, prek then runs the full local
-Ruff/mypy/pytest/coverage/documentation/packaging gate. Prek can skip that full stage when
+Ruff/mypy/pytest/coverage/documentation/packaging gate (strict mypy targets Python 3.14). Prek can skip that full stage when
 Git recognizes all commits as already present on the remote; the legacy guard
 still independently validates the complete ref set and clean worktree.
 Hooks can be bypassed and are not a security boundary; GitHub CI independently
